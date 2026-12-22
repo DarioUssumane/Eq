@@ -1,5 +1,6 @@
 package com.example.auto
 
+import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Bundle
@@ -42,6 +43,7 @@ class EqualizerMediaBrowserService : MediaBrowserServiceCompat() {
     private lateinit var mediaSession: MediaSessionCompat
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val iconCache = mutableMapOf<Int, Bitmap>()
+    private var eqServiceConnection: ServiceConnection? = null
 
     private val sessionCallback = object : MediaSessionCompat.Callback() {
         override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) {
@@ -68,7 +70,9 @@ class EqualizerMediaBrowserService : MediaBrowserServiceCompat() {
             isActive = false
         }
         sessionToken = mediaSession.sessionToken
-        GlobalEqService.ensureRunning(this, CarEqHelpers.loadCurrentEq(this))
+        val currentEq = CarEqHelpers.loadCurrentEq(this)
+        eqServiceConnection = GlobalEqService.bindForHost(this, currentEq)
+        GlobalEqService.ensureRunning(this, currentEq)
 
         updateSessionState()
 
@@ -85,6 +89,8 @@ class EqualizerMediaBrowserService : MediaBrowserServiceCompat() {
     }
 
     override fun onDestroy() {
+        GlobalEqService.unbindHost(this, eqServiceConnection)
+        eqServiceConnection = null
         serviceScope.cancel()
         mediaSession.release()
         iconCache.clear()

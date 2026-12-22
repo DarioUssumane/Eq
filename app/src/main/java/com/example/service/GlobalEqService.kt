@@ -6,15 +6,18 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
 import android.media.AudioManager
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
+import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -188,8 +191,13 @@ class GlobalEqService : Service() {
                 // Started while bound/invoked from Android Auto when FGS start is restricted.
                 currentState = liveStateSnapshot ?: prefs.load()
                 liveStateSnapshot = currentState
-                scheduleDspApply(immediate = true)
-                publishStatus()
+                dspHandler?.post {
+                    if (!globalEffect.isAttached && sessionEffects.values.none { it.isAttached }) {
+                        attachAllEffects()
+                    }
+                    applyEqToAllTargets(currentState, force = true)
+                    publishStatus()
+                }
                 return START_STICKY
             }
         }
@@ -202,7 +210,13 @@ class GlobalEqService : Service() {
         return START_STICKY
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    inner class LocalBinder : Binder() {
+        val service: GlobalEqService get() = this@GlobalEqService
+    }
+
+    private val localBinder = LocalBinder()
+
+    override fun onBind(intent: Intent?): IBinder = localBinder
 
     override fun onDestroy() {
         if (activeInstance === this) activeInstance = null
@@ -526,25 +540,38 @@ class GlobalEqService : Service() {
     private fun applyEqToAllTargets(state: EqState, force: Boolean) {
         val attachedSessions = sessionEffects.values.filter { it.isAttached }
         if (attachedSessions.isNotEmpty()) {
-            // Keep session 0 flat/bypassed while app-specific sessions are active to prevent double EQ.
-            applyEqToHolder(globalEffect, state, force = force, forceBypass = true)
+            var anyLiveSession = false
             for (holder in attachedSessions) {
                 val ok = applyEqToHolder(holder, state, force = force, forceBypass = false)
-                if (!ok) {
+                if (ok) {
+                    anyLiveSession = true
+                } else {
                     // Self-heal if Android Auto or the OEM HAL invalidated this session's effect.
                     attachHolder(holder, applyActiveEq = true)
-                    applyEqToHolder(holder, state, force = true, forceBypass = false)
+                    val retriedOk = holder.isAttached && applyEqToHolder(holder, state, force = true, forceBypass = false)
+                    if (retriedOk) {
+                        anyLiveSession = true
+                    } else {
+                        releaseHolder(holder)
+                        sessionEffects.remove(holder.sessionId)
+                    }
                 }
             }
-        } else {
-            if (!globalEffect.isAttached) {
-                attachHolder(globalEffect, applyActiveEq = true)
+            if (anyLiveSession) {
+                // Keep session 0 flat/bypassed while live app-specific sessions are active to prevent double EQ.
+                applyEqToHolder(globalEffect, state, force = force, forceBypass = true)
+                updateActiveEngineName()
+                return
             }
-            val ok = applyEqToHolder(globalEffect, state, force = force, forceBypass = false)
-            if (!ok) {
-                attachHolder(globalEffect, applyActiveEq = true)
-                applyEqToHolder(globalEffect, state, force = true, forceBypass = false)
-            }
+        }
+
+        if (!globalEffect.isAttached) {
+            attachHolder(globalEffect, applyActiveEq = true)
+        }
+        val ok = applyEqToHolder(globalEffect, state, force = force, forceBypass = false)
+        if (!ok) {
+            attachHolder(globalEffect, applyActiveEq = true)
+            applyEqToHolder(globalEffect, state, force = true, forceBypass = false)
         }
         updateActiveEngineName()
     }
@@ -810,6 +837,35 @@ class GlobalEqService : Service() {
                     )
                 }
             }
+        }
+
+        fun bindForHost(context: Context, initialState: EqState? = null): ServiceConnection? {
+            if (initialState != null) liveStateSnapshot = initialState
+            val appContext = context.applicationContext
+            val connection = object : ServiceConnection {
+                override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                    val service = (binder as? LocalBinder)?.service ?: return
+                    val state = liveStateSnapshot ?: service.currentState
+                    service.currentState = state
+                    service.scheduleDspApply(immediate = true)
+                    service.publishStatus()
+                }
+
+                override fun onServiceDisconnected(name: ComponentName?) = Unit
+            }
+            val bound = runCatching {
+                appContext.bindService(
+                    Intent(appContext, GlobalEqService::class.java),
+                    connection,
+                    Context.BIND_AUTO_CREATE,
+                )
+            }.getOrDefault(false)
+            return if (bound) connection else null
+        }
+
+        fun unbindHost(context: Context, connection: ServiceConnection?) {
+            if (connection == null) return
+            runCatching { context.applicationContext.unbindService(connection) }
         }
 
         fun ensureRunning(context: Context, initialState: EqState? = null) {
