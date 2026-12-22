@@ -68,6 +68,7 @@ class EqualizerMediaBrowserService : MediaBrowserServiceCompat() {
             isActive = false
         }
         sessionToken = mediaSession.sessionToken
+        GlobalEqService.ensureRunning(this, CarEqHelpers.loadCurrentEq(this))
 
         updateSessionState()
 

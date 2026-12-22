@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
 import android.media.AudioManager
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
 import android.os.Build
@@ -43,16 +44,29 @@ import kotlin.math.abs
 import kotlin.math.ln
 
 /**
- * Optimized foreground service applying Equalizer's 10-band EQ system-wide on audio session 0.
- *
- * Key stability & performance optimizations:
- * - Coalesced in-process DSP updates on a dedicated background HandlerThread (zero startService
- *   IPC storms or notification spam while dragging sliders).
- * - Safe DynamicsProcessing Pre-EQ initialization with progressive fallback (20ms frame -> default
- *   frame -> legacy Equalizer) and clean priority to prevent OEM HAL crashes.
- * - Targeted volume ContentObserver instead of observing all Settings.System writes.
+ * Optimized service applying Equalizer's 10-band EQ system-wide on both global session 0
+ * and active media app audio sessions (via ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION),
+ * ensuring reliable audio processing over phone speakers, Bluetooth, USB DACs, and Android Auto.
  */
 class GlobalEqService : Service() {
+
+    private class EffectHolder(val sessionId: Int) {
+        var dynamicsProcessing: DynamicsProcessing? = null
+        var legacyEqualizer: Equalizer? = null
+        var engineName: String = "Standby"
+        val lastAppliedGains = FloatArray(BAND_COUNT) { Float.NaN }
+        var lastAppliedInputGain: Float = Float.NaN
+        var lastAppliedEnabled: Boolean? = null
+
+        fun resetTracking() {
+            lastAppliedGains.fill(Float.NaN)
+            lastAppliedInputGain = Float.NaN
+            lastAppliedEnabled = null
+        }
+
+        val isAttached: Boolean
+            get() = dynamicsProcessing != null || legacyEqualizer != null
+    }
 
     private lateinit var prefs: EqPreferences
     private lateinit var audioManager: AudioManager
@@ -62,15 +76,12 @@ class GlobalEqService : Service() {
     private var dspThread: HandlerThread? = null
     private var dspHandler: Handler? = null
 
-    private var dynamicsProcessing: DynamicsProcessing? = null
-    private var legacyEqualizer: Equalizer? = null
+    private val globalEffect = EffectHolder(sessionId = 0)
+    private val sessionEffects = LinkedHashMap<Int, EffectHolder>()
     private var activeEngineName: String = "Standby"
     private var currentState: EqState = EqState()
     private val upperCutoffs = computeUpperCutoffFrequencies(DEFAULT_BAND_FREQUENCIES)
     private var effectiveCutoffs = upperCutoffs.copyOf()
-    private var lastAppliedGains = FloatArray(BAND_COUNT) { Float.NaN }
-    private var lastAppliedInputGain: Float = Float.NaN
-    private var lastAppliedEnabled: Boolean? = null
 
     @Volatile
     private var isDspApplyPending = false
@@ -80,7 +91,7 @@ class GlobalEqService : Service() {
         isDspApplyPending = false
         val snapshot = liveStateSnapshot ?: currentState
         currentState = snapshot
-        applyEqToEngine(snapshot)
+        applyEqToAllTargets(snapshot, force = false)
     }
 
     private val volumeContentObserver = object : ContentObserver(mainHandler) {
@@ -100,6 +111,25 @@ class GlobalEqService : Service() {
         }
     }
 
+    private val audioSessionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, AudioEffect.ERROR_BAD_VALUE)
+            if (sessionId <= 0) return
+            val pkg = intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME)
+            if (pkg == packageName) return
+
+            when (action) {
+                AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
+                    dspHandler?.post { onPlaybackSessionOpened(sessionId) }
+                }
+                AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
+                    dspHandler?.post { onPlaybackSessionClosed(sessionId) }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
@@ -114,6 +144,7 @@ class GlobalEqService : Service() {
 
         createNotificationChannel()
         registerVolumeListeners()
+        registerAudioSessionReceiver()
         updateDeviceVolumeFlow()
 
         audioOutputMonitor = AudioOutputMonitor(this) { device ->
@@ -128,8 +159,8 @@ class GlobalEqService : Service() {
         }
 
         dspHandler?.post {
-            attachAudioEffect()
-            applyEqToEngine(currentState, force = true)
+            attachAllEffects()
+            applyEqToAllTargets(currentState, force = true)
             publishStatus()
         }
     }
@@ -153,6 +184,14 @@ class GlobalEqService : Service() {
                 EqTileService.requestTileUpdate(this)
                 return START_STICKY
             }
+            ACTION_START_NO_FGS -> {
+                // Started while bound/invoked from Android Auto when FGS start is restricted.
+                currentState = liveStateSnapshot ?: prefs.load()
+                liveStateSnapshot = currentState
+                scheduleDspApply(immediate = true)
+                publishStatus()
+                return START_STICKY
+            }
         }
 
         if (!isForegroundStarted) startForegroundSafely()
@@ -170,8 +209,9 @@ class GlobalEqService : Service() {
         audioOutputMonitor?.stop()
         audioOutputMonitor = null
         unregisterVolumeListeners()
+        unregisterAudioSessionReceiver()
         dspHandler?.removeCallbacks(applyRunnable)
-        dspHandler?.post { releaseAudioEffect() }
+        dspHandler?.post { releaseAllEffects() }
         dspThread?.quitSafely()
         dspThread = null
         dspHandler = null
@@ -218,6 +258,33 @@ class GlobalEqService : Service() {
         }
     }
 
+    private fun onPlaybackSessionOpened(sessionId: Int) {
+        effectiveCutoffs = computeSafeCutoffs()
+        val existing = sessionEffects[sessionId]
+        val holder = existing ?: EffectHolder(sessionId).also { sessionEffects[sessionId] = it }
+        attachHolder(holder, applyActiveEq = true)
+        if (holder.isAttached) {
+            // Avoid double-EQing when a streaming app's audio session also flows through session 0.
+            applyEqToHolder(globalEffect, currentState, force = true, forceBypass = true)
+        }
+        updateActiveEngineName()
+        publishStatus()
+    }
+
+    private fun onPlaybackSessionClosed(sessionId: Int) {
+        val removed = sessionEffects.remove(sessionId) ?: return
+        releaseHolder(removed)
+        if (sessionEffects.values.none { it.isAttached }) {
+            // No active app-specific sessions left — restore global session 0 processing.
+            if (!globalEffect.isAttached) {
+                attachHolder(globalEffect, applyActiveEq = true)
+            }
+            applyEqToHolder(globalEffect, currentState, force = true, forceBypass = false)
+        }
+        updateActiveEngineName()
+        publishStatus()
+    }
+
     private fun computeSafeCutoffs(): FloatArray {
         val sampleRate = runCatching {
             audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull()
@@ -240,44 +307,68 @@ class GlobalEqService : Service() {
         return preEq
     }
 
-    private fun attachAudioEffect() {
-        releaseAudioEffect()
+    private fun attachAllEffects() {
         effectiveCutoffs = computeSafeCutoffs()
+        val hasSessions = sessionEffects.isNotEmpty()
+        if (hasSessions) {
+            for (holder in sessionEffects.values) {
+                attachHolder(holder, applyActiveEq = true)
+            }
+        }
+        attachHolder(globalEffect, applyActiveEq = sessionEffects.values.none { it.isAttached })
+        updateActiveEngineName()
+    }
+
+    private fun attachHolder(holder: EffectHolder, applyActiveEq: Boolean) {
+        releaseHolder(holder)
+        val effectiveEnabled = applyActiveEq && currentState.eqEnabled
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            // Prioritize high-resolution 20 ms frequency-domain processing (~23.4 Hz FFT bins @ 48 kHz)
-            // for cleaner bass separation and smoother highs, with progressive fallbacks if rejected.
+            // Prioritize high-resolution 20 ms frequency-domain processing for cleaner bass separation
+            // and smoother highs, with progressive fallbacks if rejected by the device HAL.
             val attachedDp = tryAttachDynamicsProcessing(
+                holder = holder,
                 variant = DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
                 preferredFrameMs = 20.0f,
+                effectiveEnabled = effectiveEnabled,
             ) || tryAttachDynamicsProcessing(
+                holder = holder,
                 variant = DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
                 preferredFrameMs = null,
+                effectiveEnabled = effectiveEnabled,
             ) || tryAttachDynamicsProcessing(
+                holder = holder,
                 variant = DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
                 preferredFrameMs = null,
+                effectiveEnabled = effectiveEnabled,
             )
             if (attachedDp) return
         }
 
-        // Graceful fallback to legacy Equalizer(priority, session 0)
+        // Graceful fallback to legacy Equalizer(priority, sessionId)
         runCatching {
-            val eq = Equalizer(EFFECT_PRIORITY, 0)
-            eq.enabled = currentState.eqEnabled
-            legacyEqualizer = eq
-            activeEngineName = "Equalizer"
+            val eq = Equalizer(EFFECT_PRIORITY, holder.sessionId)
+            eq.enabled = effectiveEnabled
+            holder.legacyEqualizer = eq
+            holder.engineName = "Equalizer"
         }.onFailure { err ->
-            activeEngineName = "Standby"
-            _status.value = _status.value.copy(errorMessage = err.localizedMessage)
+            holder.engineName = "Standby"
+            if (holder.sessionId == 0) {
+                _status.value = _status.value.copy(errorMessage = err.localizedMessage)
+            }
         }
     }
 
-    private fun tryAttachDynamicsProcessing(variant: Int, preferredFrameMs: Float?): Boolean {
+    private fun tryAttachDynamicsProcessing(
+        holder: EffectHolder,
+        variant: Int,
+        preferredFrameMs: Float?,
+        effectiveEnabled: Boolean,
+    ): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
         return runCatching {
-            val enabled = currentState.eqEnabled
             val gains = currentState.effectiveGains()
-            val inputGain = if (enabled) currentState.effectiveInputGainDb() else 0f
-            val preEq = buildPreEqConfig(enabled, gains, effectiveCutoffs)
+            val inputGain = if (effectiveEnabled) currentState.effectiveInputGainDb() else 0f
+            val preEq = buildPreEqConfig(effectiveEnabled, gains, effectiveCutoffs)
 
             val builder = DynamicsProcessing.Config.Builder(
                 variant,
@@ -293,20 +384,18 @@ class GlobalEqService : Service() {
             if (preferredFrameMs != null) {
                 builder.setPreferredFrameDuration(preferredFrameMs)
             }
-            // Seed full Pre-EQ cutoffs, gains, and volume gain BEFORE native engine creation
-            // so all 10 bands (32 Hz – 16 kHz) map cleanly from frame 0.
             builder.setInputGainAllChannelsTo(inputGain)
             builder.setPreEqAllChannelsTo(preEq)
 
-            val dp = DynamicsProcessing(EFFECT_PRIORITY, 0, builder.build())
-            dp.enabled = enabled
-            dynamicsProcessing = dp
+            val dp = DynamicsProcessing(EFFECT_PRIORITY, holder.sessionId, builder.build())
+            dp.enabled = effectiveEnabled
+            holder.dynamicsProcessing = dp
             for (i in 0 until BAND_COUNT) {
-                lastAppliedGains[i] = if (enabled) gains.getOrElse(i) { 0f } else 0f
+                holder.lastAppliedGains[i] = if (effectiveEnabled) gains.getOrElse(i) { 0f } else 0f
             }
-            lastAppliedInputGain = inputGain
-            lastAppliedEnabled = enabled
-            activeEngineName = if (variant == DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION) {
+            holder.lastAppliedInputGain = inputGain
+            holder.lastAppliedEnabled = effectiveEnabled
+            holder.engineName = if (variant == DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION) {
                 "DynamicsProcessing"
             } else {
                 "DynamicsProcessing (TR)"
@@ -315,9 +404,18 @@ class GlobalEqService : Service() {
         }.getOrDefault(false)
     }
 
-    private fun releaseAudioEffect() {
+    private fun releaseAllEffects() {
+        for (holder in sessionEffects.values) {
+            releaseHolder(holder)
+        }
+        sessionEffects.clear()
+        releaseHolder(globalEffect)
+        activeEngineName = "Standby"
+    }
+
+    private fun releaseHolder(holder: EffectHolder) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val dp = dynamicsProcessing
+            val dp = holder.dynamicsProcessing
             if (dp != null) {
                 runCatching {
                     val flatPreEq = buildPreEqConfig(false, List(BAND_COUNT) { 0f }, effectiveCutoffs)
@@ -328,9 +426,9 @@ class GlobalEqService : Service() {
                 runCatching { dp.release() }
             }
         }
-        dynamicsProcessing = null
+        holder.dynamicsProcessing = null
 
-        val eq = legacyEqualizer
+        val eq = holder.legacyEqualizer
         if (eq != null) {
             runCatching {
                 val bandCount = eq.numberOfBands.toInt().coerceAtLeast(0)
@@ -341,10 +439,21 @@ class GlobalEqService : Service() {
             }
             runCatching { eq.release() }
         }
-        legacyEqualizer = null
-        lastAppliedGains.fill(Float.NaN)
-        lastAppliedInputGain = Float.NaN
-        lastAppliedEnabled = null
+        holder.legacyEqualizer = null
+        holder.engineName = "Standby"
+        holder.resetTracking()
+    }
+
+    private fun updateActiveEngineName() {
+        val attachedSessions = sessionEffects.values.filter { it.isAttached }
+        activeEngineName = when {
+            attachedSessions.isNotEmpty() -> {
+                val primary = attachedSessions.first().engineName
+                if (attachedSessions.size == 1) "$primary (App)" else "$primary (${attachedSessions.size})"
+            }
+            globalEffect.isAttached -> globalEffect.engineName
+            else -> "Standby"
+        }
     }
 
     private fun onHardwareVolumeChanged() {
@@ -397,47 +506,74 @@ class GlobalEqService : Service() {
                 deviceKey = device.key,
                 timestampMs = System.currentTimeMillis(),
             )
-            // Re-attach Pre-EQ on route changes (including Bluetooth car / Android Auto)
-            // so session 0 processing binds cleanly to the new output path.
             dspHandler?.post {
-                attachAudioEffect()
-                applyEqToEngine(next, force = true)
+                attachAllEffects()
+                applyEqToAllTargets(next, force = true)
                 publishStatus()
             }
             notifyUiChanged()
         } else {
-            // Preserve the user's current/unsaved edits across route changes; just re-attach Pre-EQ cleanly.
             val active = liveStateSnapshot ?: currentState
             dspHandler?.post {
-                attachAudioEffect()
-                applyEqToEngine(active, force = true)
+                attachAllEffects()
+                applyEqToAllTargets(active, force = true)
                 publishStatus()
             }
             notifyUiChanged()
         }
     }
 
-    private fun applyEqToEngine(state: EqState, force: Boolean = false) {
+    private fun applyEqToAllTargets(state: EqState, force: Boolean) {
+        val attachedSessions = sessionEffects.values.filter { it.isAttached }
+        if (attachedSessions.isNotEmpty()) {
+            // Keep session 0 flat/bypassed while app-specific sessions are active to prevent double EQ.
+            applyEqToHolder(globalEffect, state, force = force, forceBypass = true)
+            for (holder in attachedSessions) {
+                val ok = applyEqToHolder(holder, state, force = force, forceBypass = false)
+                if (!ok) {
+                    // Self-heal if Android Auto or the OEM HAL invalidated this session's effect.
+                    attachHolder(holder, applyActiveEq = true)
+                    applyEqToHolder(holder, state, force = true, forceBypass = false)
+                }
+            }
+        } else {
+            if (!globalEffect.isAttached) {
+                attachHolder(globalEffect, applyActiveEq = true)
+            }
+            val ok = applyEqToHolder(globalEffect, state, force = force, forceBypass = false)
+            if (!ok) {
+                attachHolder(globalEffect, applyActiveEq = true)
+                applyEqToHolder(globalEffect, state, force = true, forceBypass = false)
+            }
+        }
+        updateActiveEngineName()
+    }
+
+    private fun applyEqToHolder(
+        holder: EffectHolder,
+        state: EqState,
+        force: Boolean,
+        forceBypass: Boolean,
+    ): Boolean {
         val gains = state.effectiveGains()
-        val enabled = state.eqEnabled
+        val enabled = state.eqEnabled && !forceBypass
         val targetInputGain = if (enabled) state.effectiveInputGainDb() else 0f
 
-        // Skip redundant binder calls when enabled flag, volume gain, and all bands are unchanged
-        if (!force && lastAppliedEnabled == enabled) {
-            var anyChanged = abs(targetInputGain - lastAppliedInputGain) >= 0.04f
+        if (!force && holder.lastAppliedEnabled == enabled) {
+            var anyChanged = abs(targetInputGain - holder.lastAppliedInputGain) >= 0.04f
             if (!anyChanged) {
                 for (i in 0 until BAND_COUNT) {
-                    if (abs(gains[i] - lastAppliedGains[i]) >= 0.04f) {
+                    if (abs(gains[i] - holder.lastAppliedGains[i]) >= 0.04f) {
                         anyChanged = true
                         break
                     }
                 }
             }
-            if (!anyChanged) return
+            if (!anyChanged) return true
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val dp = dynamicsProcessing
+            val dp = holder.dynamicsProcessing
             if (dp != null) {
                 val ok = runCatching {
                     val sentBands = if (force) {
@@ -451,30 +587,30 @@ class GlobalEqService : Service() {
                     if (!sentBands) {
                         for (i in 0 until BAND_COUNT) {
                             val targetGain = if (enabled) gains[i] else 0f
-                            if (force || lastAppliedEnabled != enabled || abs(targetGain - lastAppliedGains[i]) >= 0.04f) {
+                            if (force || holder.lastAppliedEnabled != enabled || abs(targetGain - holder.lastAppliedGains[i]) >= 0.04f) {
                                 val band = DynamicsProcessing.EqBand(true, effectiveCutoffs[i], targetGain)
                                 dp.setPreEqBandAllChannelsTo(i, band)
                             }
                         }
                     }
-                    if (force || abs(targetInputGain - lastAppliedInputGain) >= 0.04f) {
+                    if (force || abs(targetInputGain - holder.lastAppliedInputGain) >= 0.04f) {
                         dp.setInputGainAllChannelsTo(targetInputGain)
-                        lastAppliedInputGain = targetInputGain
+                        holder.lastAppliedInputGain = targetInputGain
                     }
                     for (i in 0 until BAND_COUNT) {
-                        lastAppliedGains[i] = if (enabled) gains[i] else 0f
+                        holder.lastAppliedGains[i] = if (enabled) gains[i] else 0f
                     }
-                    if (force || lastAppliedEnabled != enabled) {
+                    if (force || holder.lastAppliedEnabled != enabled) {
                         dp.enabled = enabled
-                        lastAppliedEnabled = enabled
+                        holder.lastAppliedEnabled = enabled
                     }
                 }.isSuccess
-                if (ok) return
+                if (ok) return true
             }
         }
 
-        val eq = legacyEqualizer ?: return
-        runCatching {
+        val eq = holder.legacyEqualizer ?: return false
+        return runCatching {
             val bandCount = eq.numberOfBands.toInt().coerceAtLeast(0)
             val range = eq.bandLevelRange
             val minMb = range[0].toInt()
@@ -486,10 +622,10 @@ class GlobalEqService : Service() {
                 eq.setBandLevel(b.toShort(), (if (enabled) mb else 0).toShort())
             }
             eq.enabled = enabled
-            for (i in 0 until BAND_COUNT) lastAppliedGains[i] = if (enabled) gains[i] else 0f
-            lastAppliedInputGain = targetInputGain
-            lastAppliedEnabled = enabled
-        }
+            for (i in 0 until BAND_COUNT) holder.lastAppliedGains[i] = if (enabled) gains[i] else 0f
+            holder.lastAppliedInputGain = targetInputGain
+            holder.lastAppliedEnabled = enabled
+        }.isSuccess
     }
 
     private fun sampleLogInterpolatedGain(freqHz: Float, gains: List<Float>): Float {
@@ -526,6 +662,25 @@ class GlobalEqService : Service() {
         runCatching { unregisterReceiver(volumeReceiver) }
     }
 
+    private fun registerAudioSessionReceiver() {
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
+                addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+            }
+            ContextCompat.registerReceiver(
+                this,
+                audioSessionReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+        }
+    }
+
+    private fun unregisterAudioSessionReceiver() {
+        runCatching { unregisterReceiver(audioSessionReceiver) }
+    }
+
     private fun publishStatus() {
         _status.value = ServiceStatus(
             running = true,
@@ -540,7 +695,6 @@ class GlobalEqService : Service() {
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java) ?: return
-            // Remove the previous channel so older Android versions adopt IMPORTANCE_MIN.
             runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -585,11 +739,12 @@ class GlobalEqService : Service() {
         const val CHANNEL_ID = "equalizer_background_service_v2"
         const val NOTIFICATION_ID = 1042
         const val ACTION_START = "com.example.equalizer.ACTION_START"
+        const val ACTION_START_NO_FGS = "com.example.equalizer.ACTION_START_NO_FGS"
         const val ACTION_STOP = "com.example.equalizer.ACTION_STOP"
         const val ACTION_TOGGLE_ENABLED = "com.example.equalizer.ACTION_TOGGLE_ENABLED"
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
-        private const val EFFECT_PRIORITY = 100
+        private const val EFFECT_PRIORITY = 1000
         private const val DSP_THROTTLE_MS = 28L
 
         @Volatile
@@ -639,12 +794,36 @@ class GlobalEqService : Service() {
 
         fun start(context: Context, initialState: EqState? = null) {
             if (initialState != null) liveStateSnapshot = initialState
-            val intent = Intent(context, GlobalEqService::class.java).apply {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, GlobalEqService::class.java).apply {
                 action = ACTION_START
             }
             runCatching {
-                ContextCompat.startForegroundService(context, intent)
+                ContextCompat.startForegroundService(appContext, intent)
+            }.onFailure {
+                // Fallback when triggered from a bound Android Auto component under Android 12+ FGS restrictions.
+                runCatching {
+                    appContext.startService(
+                        Intent(appContext, GlobalEqService::class.java).apply {
+                            action = ACTION_START_NO_FGS
+                        }
+                    )
+                }
             }
+        }
+
+        fun ensureRunning(context: Context, initialState: EqState? = null) {
+            val service = activeInstance
+            if (service != null) {
+                if (initialState != null) {
+                    liveStateSnapshot = initialState
+                    service.currentState = initialState
+                    service.scheduleDspApply(immediate = true)
+                    service.publishStatus()
+                }
+                return
+            }
+            start(context, initialState)
         }
 
         fun stop(context: Context) {
@@ -656,7 +835,7 @@ class GlobalEqService : Service() {
 
         /**
          * Publishes a state change initiated outside the phone ViewModel (e.g. Android Auto).
-         * Persists synchronously, updates DSP, notification, tile, phone UI, and car screens.
+         * Persists synchronously, updates DSP, tile, phone UI, and car screens.
          */
         fun publishExternalState(
             context: Context,
