@@ -121,31 +121,33 @@ class UpdaterViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update { it.copy(status = UpdateStatus.Checking) }
             }
             val result = updater.checkLatestUpdate(config)
-            result.onSuccess { candidate ->
-                if (candidate == null) {
-                    _uiState.update {
-                        it.copy(
-                            status = if (silentIfUpToDate) UpdateStatus.Idle else UpdateStatus.Error(
-                                "No APK release found yet. Push to GitHub so the build workflow creates a release."
+            result.onSuccess { checkResult ->
+                when (checkResult) {
+                    is UpdateCheckResult.NoRelease -> {
+                        _uiState.update {
+                            it.copy(
+                                status = if (silentIfUpToDate) UpdateStatus.Idle else UpdateStatus.Error(checkResult.reason)
                             )
-                        )
+                        }
                     }
-                    return@onSuccess
-                }
-                val isNewer = AppUpdater.isNewerVersion(
-                    installedCode = BuildConfig.VERSION_CODE,
-                    installedName = BuildConfig.VERSION_NAME,
-                    candidate = candidate,
-                )
-                _uiState.update {
-                    it.copy(
-                        status = if (isNewer) {
-                            UpdateStatus.UpdateAvailable(candidate)
-                        } else {
-                            UpdateStatus.UpToDate()
-                        },
-                        bannerDismissedForVersion = if (isNewer && it.bannerDismissedForVersion != candidate.versionName) null else it.bannerDismissedForVersion,
-                    )
+                    is UpdateCheckResult.Found -> {
+                        val candidate = checkResult.update
+                        val isNewer = AppUpdater.isNewerVersion(
+                            installedCode = BuildConfig.VERSION_CODE,
+                            installedName = BuildConfig.VERSION_NAME,
+                            candidate = candidate,
+                        )
+                        _uiState.update {
+                            it.copy(
+                                status = if (isNewer) {
+                                    UpdateStatus.UpdateAvailable(candidate)
+                                } else {
+                                    UpdateStatus.UpToDate()
+                                },
+                                bannerDismissedForVersion = if (isNewer && it.bannerDismissedForVersion != candidate.versionName) null else it.bannerDismissedForVersion,
+                            )
+                        }
+                    }
                 }
             }.onFailure { err ->
                 if (!silentIfUpToDate) {

@@ -5,9 +5,17 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: equalizer-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -28,9 +36,15 @@ jobs:
           sdkmanager "platform-tools" "build-tools;36.0.0" "platforms;android-37" || \
             sdkmanager "platform-tools" "build-tools;36.0.0" "platforms;android-37.0" || true
 
-      - name: Generate debug keystore if missing
+      - name: Prepare debug keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f debug.keystore ]; then
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "$DEBUG_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > debug.keystore
+          elif [ -f debug.keystore.base64 ]; then
+            tr -d '\n\r ' < debug.keystore.base64 | base64 -d > debug.keystore
+          elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \
@@ -45,18 +59,46 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Increment versionCode and versionName
+        id: ver
+        run: |
+          VER_CODE=$(( ${{ github.run_number }} + 1 ))
+          VER_NAME="1.${{ github.run_number }}"
+          sed -i -E "s/versionCode\s*=\s*[0-9]+/versionCode = ${VER_CODE}/" app/build.gradle.kts
+          sed -i -E "s/versionName\s*=\s*\"[^\"]+\"/versionName = \"${VER_NAME}\"/" app/build.gradle.kts
+          echo "code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+          echo "name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+
       - name: Build Debug APK
         run: |
           chmod +x gradlew 2>/dev/null || true
           if [ -f gradlew ]; then
-            ./gradlew :app:assembleDebug --no-daemon
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace
           else
-            gradle :app:assembleDebug --no-daemon
+            gradle :app:assembleDebug --no-daemon --stacktrace
           fi
+
+      - name: Prepare versioned APK asset
+        run: |
+          SRC=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          cp "$SRC" "equalizer-v${{ steps.ver.outputs.name }}.apk"
 
       - name: Upload Equalizer Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: Equalizer-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: equalizer-apk
+          path: equalizer-v${{ steps.ver.outputs.name }}.apk
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.ver.outputs.name }}"
+          gh release create "$TAG" "equalizer-${TAG}.apk" \
+            --target "$GITHUB_SHA" \
+            --title "EQualizer ${TAG}" \
+            --notes "Automatic build ${TAG} (versionCode ${{ steps.ver.outputs.code }}) from commit ${GITHUB_SHA::7}" \
+            --latest || \
+          gh release upload "$TAG" "equalizer-${TAG}.apk" --clobber

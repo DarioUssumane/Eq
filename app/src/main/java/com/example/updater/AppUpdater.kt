@@ -32,6 +32,11 @@ data class AvailableUpdate(
     val fileSizeBytes: Long,
 )
 
+sealed interface UpdateCheckResult {
+    data class Found(val update: AvailableUpdate) : UpdateCheckResult
+    data class NoRelease(val reason: String) : UpdateCheckResult
+}
+
 /**
  * Checks GitHub Releases (or latest successful Actions APK artifact as fallback), compares the
  * remote version against the installed app version, downloads safely into cacheDir/updates/,
@@ -59,15 +64,19 @@ class AppUpdater {
         return builder
     }
 
-    suspend fun checkLatestUpdate(config: UpdateSourceConfig): Result<AvailableUpdate?> = withContext(Dispatchers.IO) {
+    suspend fun checkLatestUpdate(config: UpdateSourceConfig): Result<UpdateCheckResult> = withContext(Dispatchers.IO) {
         runCatching {
             require(config.isConfigured) { "Enter a GitHub repository as owner/repo." }
             // Prefer GitHub Releases (works with zero token on public repos!)
-            val releaseUpdate = fetchLatestRelease(config)
-            if (releaseUpdate != null) return@runCatching releaseUpdate
+            val releaseUpdate = fetchLatestRelease(config) ?: fetchFirstReleaseWithApk(config)
+            if (releaseUpdate != null) return@runCatching UpdateCheckResult.Found(releaseUpdate)
 
-            // Fallback: check latest successful Actions build run (requires token on private/artifacts)
-            fetchLatestWorkflowArtifact(config)
+            // Fallback: check latest successful Actions build run (requires token to download artifact zips)
+            val artifactUpdate = fetchLatestWorkflowArtifact(config)
+            if (artifactUpdate != null) return@runCatching UpdateCheckResult.Found(artifactUpdate)
+
+            // Give the user the exact reason from GitHub's API instead of a generic error
+            UpdateCheckResult.NoRelease(diagnoseMissingRelease(config))
         }
     }
 
@@ -79,42 +88,57 @@ class AppUpdater {
             if (!resp.isSuccessful) {
                 throw IllegalStateException("GitHub returned ${resp.code}: ${extractMessage(body)}")
             }
-            val json = JSONObject(body)
-            val tag = json.optString("tag_name").trim()
-            val cleanVersion = tag.removePrefix("v").removePrefix("V").ifBlank { tag }
-            val notes = json.optString("body").trim()
-            val htmlUrl = json.optString("html_url").trim()
-            val parsedCode = parseVersionCode(cleanVersion, notes)
-            val assets = json.optJSONArray("assets") ?: JSONArray()
-            var apkAssetUrl = ""
-            var apkAssetSize = 0L
-            for (i in 0 until assets.length()) {
-                val asset = assets.optJSONObject(i) ?: continue
-                val name = asset.optString("name")
-                if (name.endsWith(".apk", ignoreCase = true)) {
-                    // Use API asset URL when a token is provided (required for private repos),
-                    // or direct browser_download_url for public repos.
-                    apkAssetUrl = if (config.token.isNotBlank()) {
-                        asset.optString("url")
-                    } else {
-                        asset.optString("browser_download_url")
-                    }
-                    apkAssetSize = asset.optLong("size", 0L)
-                    break
-                }
-            }
-            if (apkAssetUrl.isBlank()) return@use null
-            AvailableUpdate(
-                versionName = cleanVersion.ifBlank { "latest" },
-                versionCode = parsedCode,
-                downloadUrl = apkAssetUrl,
-                isZipArtifact = false,
-                isGitHubApiAsset = config.token.isNotBlank(),
-                releaseNotes = notes.ifBlank { "New build ready from ${config.repo}." },
-                htmlUrl = htmlUrl,
-                fileSizeBytes = apkAssetSize,
-            )
+            parseReleaseObject(JSONObject(body), config)
         }
+    }
+
+    private fun fetchFirstReleaseWithApk(config: UpdateSourceConfig): AvailableUpdate? {
+        val url = "https://api.github.com/repos/${config.owner}/${config.repoName}/releases?per_page=10"
+        return client.newCall(apiRequest(url, config.token).get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val arr = JSONArray(resp.body?.string().orEmpty())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optBoolean("draft", false)) continue
+                parseReleaseObject(obj, config)?.let { return@use it }
+            }
+            null
+        }
+    }
+
+    private fun parseReleaseObject(json: JSONObject, config: UpdateSourceConfig): AvailableUpdate? {
+        val tag = json.optString("tag_name").trim()
+        val cleanVersion = tag.removePrefix("v").removePrefix("V").ifBlank { tag }
+        val notes = json.optString("body").trim()
+        val htmlUrl = json.optString("html_url").trim()
+        val parsedCode = parseVersionCode(cleanVersion, notes)
+        val assets = json.optJSONArray("assets") ?: JSONArray()
+        var apkAssetUrl = ""
+        var apkAssetSize = 0L
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            val name = asset.optString("name")
+            if (name.endsWith(".apk", ignoreCase = true)) {
+                apkAssetUrl = if (config.token.isNotBlank()) {
+                    asset.optString("url")
+                } else {
+                    asset.optString("browser_download_url")
+                }
+                apkAssetSize = asset.optLong("size", 0L)
+                break
+            }
+        }
+        if (apkAssetUrl.isBlank()) return null
+        return AvailableUpdate(
+            versionName = cleanVersion.ifBlank { "latest" },
+            versionCode = parsedCode,
+            downloadUrl = apkAssetUrl,
+            isZipArtifact = false,
+            isGitHubApiAsset = config.token.isNotBlank(),
+            releaseNotes = notes.ifBlank { "New build ready from ${config.repo}." },
+            htmlUrl = htmlUrl,
+            fileSizeBytes = apkAssetSize,
+        )
     }
 
     private fun fetchLatestWorkflowArtifact(config: UpdateSourceConfig): AvailableUpdate? {
@@ -140,7 +164,8 @@ class AppUpdater {
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 if (!item.optBoolean("expired", false)) {
-                    if (item.optString("name") == "equalizer-apk") {
+                    val name = item.optString("name")
+                    if (name == "equalizer-apk" || name.contains("apk", ignoreCase = true)) {
                         chosen = item
                         break
                     }
@@ -163,6 +188,46 @@ class AppUpdater {
             htmlUrl = htmlUrl,
             fileSizeBytes = artifact.optLong("size_in_bytes", 0L),
         )
+    }
+
+    private fun diagnoseMissingRelease(config: UpdateSourceConfig): String {
+        val repoUrl = "https://api.github.com/repos/${config.owner}/${config.repoName}"
+        val repoCode = runCatching {
+            client.newCall(apiRequest(repoUrl, config.token).get().build()).execute().use { it.code }
+        }.getOrDefault(0)
+        if (repoCode == 404) {
+            return if (config.token.isBlank()) {
+                "Repository not found or it is private. Add a read-only GitHub token below."
+            } else {
+                "Repository not found or token lacks access to ${config.repo}."
+            }
+        }
+        val runsUrl = "https://api.github.com/repos/${config.owner}/${config.repoName}/actions/runs?per_page=3"
+        return runCatching {
+            client.newCall(apiRequest(runsUrl, config.token).get().build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@use "No APK release found yet. Check GitHub Releases or Actions."
+                }
+                val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("workflow_runs")
+                if (arr == null || arr.length() == 0) {
+                    return@use "No GitHub Actions builds found yet. Push to GitHub so the workflow builds and publishes an APK."
+                }
+                val latest = arr.optJSONObject(0) ?: return@use "No APK release found yet."
+                val runNum = latest.optInt("run_number", 0)
+                val status = latest.optString("status")
+                val conclusion = latest.optString("conclusion")
+                when {
+                    status == "in_progress" || status == "queued" ->
+                        "GitHub build #$runNum is still running ($status). Check again in a couple minutes."
+                    conclusion == "failure" ->
+                        "Latest GitHub build #$runNum failed. Open the Actions tab on GitHub to view the error."
+                    conclusion == "success" && config.token.isBlank() ->
+                        "Build #$runNum succeeded, but no Release APK was published. Enable Read & write workflow permissions in GitHub or add a token below."
+                    else ->
+                        "No APK release found yet. Push the latest code so the build workflow creates a release."
+                }
+            }
+        }.getOrDefault("No APK release found yet. Push to GitHub so the build workflow creates a release.")
     }
 
     suspend fun downloadAndVerifyApk(
