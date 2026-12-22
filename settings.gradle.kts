@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Bandcraft"
+rootProject.name = "EQualizer"
 
 include(":app")

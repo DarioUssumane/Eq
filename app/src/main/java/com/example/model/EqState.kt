@@ -1,14 +1,15 @@
 package com.example.model
 
+import androidx.compose.runtime.Immutable
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 const val BAND_COUNT = 10
-const val GAIN_MIN = -15f
-const val GAIN_MAX = 15f
-const val DISPLAY_DB_RANGE = 18f
-const val SNAP_ZERO_THRESHOLD = 0.35f
+const val GAIN_MIN = -50f
+const val GAIN_MAX = 50f
+const val DISPLAY_DB_RANGE = 58f
+const val SNAP_ZERO_THRESHOLD = 0.6f
 
 val DEFAULT_BAND_FREQUENCIES = floatArrayOf(
     32f, 64f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f
@@ -20,11 +21,6 @@ val DEFAULT_BAND_LABELS = listOf(
 
 val DEFAULT_BAND_QS = floatArrayOf(
     0.707f, 1.414f, 1.414f, 1.414f, 1.414f, 1.414f, 1.414f, 1.414f, 1.414f, 0.707f
-)
-
-// Seeded into EQ 1 (low-volume loudness contour) the first time Dual EQ is activated from flat
-val DEFAULT_EQ1_SEED = floatArrayOf(
-    5.0f, 4.0f, 2.0f, 0.0f, -1.0f, -1.0f, 0.0f, 1.5f, 3.0f, 3.5f
 )
 
 enum class BandType {
@@ -41,14 +37,6 @@ enum class BandType {
     }
 }
 
-enum class AudioSource(val label: String) {
-    DEMO("Demo Loop"),
-    PINK("Pink Noise"),
-    WHITE("White Noise"),
-    SINE("Test Tone"),
-    FILE("Your Music"),
-}
-
 enum class BlendSource {
     TEST,
     VOLUME,
@@ -59,13 +47,16 @@ enum class EqSlot {
     EQ2,
 }
 
+@Immutable
 data class EqState(
     val dualMode: Boolean = false,
     val activeSlot: EqSlot = EqSlot.EQ1,
     val eq1Gains: List<Float> = List(BAND_COUNT) { 0f },
     val eq2Gains: List<Float> = List(BAND_COUNT) { 0f },
+    val eq1InputGainDb: Float = 0f,
+    val eq2InputGainDb: Float = 0f,
     val bandMuted: List<Boolean> = List(BAND_COUNT) { false },
-    val blendSource: BlendSource = BlendSource.TEST,
+    val blendSource: BlendSource = BlendSource.VOLUME,
     val eqBlend: Float = 0.5f,
     val eqEnabled: Boolean = true,
     val hasInitializedDual: Boolean = false,
@@ -85,14 +76,27 @@ data class EqState(
         }
     }
 
+    fun effectiveInputGainDb(blendOverride: Float? = null): Float {
+        val blend = (blendOverride ?: eqBlend).coerceIn(0f, 1f)
+        return if (dualMode) {
+            (eq1InputGainDb + (eq2InputGainDb - eq1InputGainDb) * blend).coerceIn(GAIN_MIN, GAIN_MAX)
+        } else {
+            eq1InputGainDb.coerceIn(GAIN_MIN, GAIN_MAX)
+        }
+    }
+
     fun editableGains(): List<Float> = if (dualMode && activeSlot == EqSlot.EQ2) eq2Gains else eq1Gains
+
+    fun editableInputGainDb(): Float = if (dualMode && activeSlot == EqSlot.EQ2) eq2InputGainDb else eq1InputGainDb
 
     fun isSlotFlat(slot: EqSlot): Boolean {
         val gains = if (slot == EqSlot.EQ2) eq2Gains else eq1Gains
-        return gains.all { abs(it) < 0.05f }
+        val inputGain = if (slot == EqSlot.EQ2) eq2InputGainDb else eq1InputGainDb
+        return abs(inputGain) < 0.05f && gains.all { abs(it) < 0.05f }
     }
 
-    fun isSingleModified(): Boolean = eq1Gains.any { abs(it) >= 0.05f } || bandMuted.any { it }
+    fun isSingleModified(): Boolean =
+        abs(eq1InputGainDb) >= 0.05f || eq1Gains.any { abs(it) >= 0.05f } || bandMuted.any { it }
 
     fun eq1Percent(): Int = ((1f - eqBlend.coerceIn(0f, 1f)) * 100f).roundToInt()
     fun eq2Percent(): Int = 100 - eq1Percent()
@@ -130,13 +134,7 @@ fun formatDb(db: Float): String {
     return "$sign${"%.1f".format(rounded)}"
 }
 
-fun formatTime(seconds: Double): String {
-    val total = seconds.coerceAtLeast(0.0).toInt()
-    val mins = total / 60
-    val secs = total % 60
-    return "%d:%02d".format(mins, secs)
-}
-
+@Immutable
 data class ServiceStatus(
     val running: Boolean = false,
     val engineName: String = "Standby",

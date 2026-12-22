@@ -1,11 +1,13 @@
 package com.example.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -22,6 +24,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,8 +41,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -41,24 +54,38 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.DmSansFontFamily
-import com.example.ui.theme.FaderCapBottom
-import com.example.ui.theme.FaderCapTop
-import com.example.ui.theme.StudioAmber
-import com.example.ui.theme.StudioAmberBright
-import com.example.ui.theme.StudioBorder
-import com.example.ui.theme.StudioBorderStrong
-import com.example.ui.theme.StudioCanvas
-import com.example.ui.theme.StudioCyan
-import com.example.ui.theme.StudioSurface
-import com.example.ui.theme.StudioSurfaceRaised
-import com.example.ui.theme.StudioText
-import com.example.ui.theme.StudioTextMuted
-import com.example.ui.theme.StudioTextPrimary
-import com.example.ui.theme.StudioTrackRecess
+import com.example.ui.theme.StudioMotion
+import com.example.ui.theme.StudioTheme
+import com.example.ui.theme.liquidGlassSurface
+import com.example.ui.theme.studioPressScale
+import kotlin.math.abs
+import kotlin.math.exp
+
+private const val SLIDER_SETTLE_EPSILON = 0.001f
+
+private class DualSliderBrushCache {
+    private var lastPad = Float.NaN
+    private var lastUsable = Float.NaN
+    private var lastIsDark = false
+    private var cached: Brush? = null
+
+    fun get(pad: Float, usable: Float, left: Color, mid: Color, right: Color, isDark: Boolean): Brush {
+        val existing = cached
+        if (existing != null && pad == lastPad && usable == lastUsable && isDark == lastIsDark) return existing
+        lastPad = pad
+        lastUsable = usable
+        lastIsDark = isDark
+        return Brush.horizontalGradient(
+            colors = listOf(left, mid, right),
+            startX = pad,
+            endX = pad + usable,
+        ).also { cached = it }
+    }
+}
 
 /**
- * Custom dark studio horizontal slider matching `.studio-slider` aesthetic.
- * Optionally uses a cyan-to-amber gradient track for Dual EQ volume blending.
+ * Custom Liquid Glass horizontal slider with crystal thumb knob.
+ * Tracks 1:1 during drag and glides smoothly at 120 Hz on taps or hardware volume changes.
  */
 @Composable
 fun StudioSlider(
@@ -66,11 +93,63 @@ fun StudioSlider(
     onValueChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
     isDualBlend: Boolean = false,
-    accentColor: Color = StudioAmber,
+    accentColor: Color? = null,
     testTagName: String = "studio_slider",
     accessibilityLabel: String = "Studio slider",
 ) {
+    val colors = StudioTheme.colors
+    val resolvedAccent = accentColor ?: colors.accentAmber
+    val density = LocalDensity.current
     val clamped = value.coerceIn(0f, 1f)
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
+    var isDragging by remember { mutableStateOf(false) }
+
+    var displayValue by remember { mutableFloatStateOf(clamped) }
+    LaunchedEffect(clamped, isDragging) {
+        if (isDragging) {
+            displayValue = clamped
+            return@LaunchedEffect
+        }
+        var prevNanos = 0L
+        while (abs(clamped - displayValue) > SLIDER_SETTLE_EPSILON) {
+            withFrameNanos { nowNanos ->
+                val dt = if (prevNanos == 0L) {
+                    1f / 120f
+                } else {
+                    ((nowNanos - prevNanos) / 1_000_000_000f).coerceIn(1f / 240f, 0.05f)
+                }
+                prevNanos = nowNanos
+                val alpha = (1f - exp(-24f * dt)).coerceIn(0f, 1f)
+                displayValue += (clamped - displayValue) * alpha
+            }
+        }
+        displayValue = clamped
+    }
+
+    val thumbScale by animateFloatAsState(
+        targetValue = if (isDragging) 1.12f else 1f,
+        animationSpec = StudioMotion.PressSpring,
+        label = "slider_thumb_scale",
+    )
+
+    val padPx = remember(density) { with(density) { 12.dp.toPx() } }
+    val trackHPx = remember(density) { with(density) { 7.dp.toPx() } }
+    val trackCorner = remember(trackHPx) { CornerRadius(trackHPx / 2f, trackHPx / 2f) }
+    val thumbBaseRPx = remember(density) { with(density) { 11.dp.toPx() } }
+    val thumbShadowPadPx = remember(density) { with(density) { 1.dp.toPx() } }
+    val thumbShadowOffsetPx = remember(density) { with(density) { 2.dp.toPx() } }
+    val thumbDotRPx = remember(density) { with(density) { 3.dp.toPx() } }
+    val trackStroke = remember { Stroke(width = 1f) }
+    val thumbRingStroke = remember(density) { with(density) { Stroke(width = 1.8.dp.toPx()) } }
+    val thumbBrush = remember(thumbBaseRPx, colors.isDark) {
+        Brush.verticalGradient(
+            colors = listOf(colors.capTop, colors.capBottom),
+            startY = -thumbBaseRPx,
+            endY = thumbBaseRPx,
+        )
+    }
+    val dualBrushCache = remember { DualSliderBrushCache() }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -79,93 +158,100 @@ fun StudioSlider(
             .semantics { contentDescription = accessibilityLabel }
             .pointerInput(Unit) {
                 detectTapGestures { offset ->
-                    val pad = 12.dp.toPx()
-                    val usable = (size.width - pad * 2f).coerceAtLeast(1f)
-                    onValueChange(((offset.x - pad) / usable).coerceIn(0f, 1f))
+                    val usable = (size.width - padPx * 2f).coerceAtLeast(1f)
+                    latestOnValueChange(((offset.x - padPx) / usable).coerceIn(0f, 1f))
                 }
             }
             .pointerInput(Unit) {
-                detectHorizontalDragGestures { change, _ ->
-                    change.consume()
-                    val pad = 12.dp.toPx()
-                    val usable = (size.width - pad * 2f).coerceAtLeast(1f)
-                    onValueChange(((change.position.x - pad) / usable).coerceIn(0f, 1f))
-                }
+                detectHorizontalDragGestures(
+                    onDragStart = { isDragging = true },
+                    onDragEnd = { isDragging = false },
+                    onDragCancel = { isDragging = false },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val usable = (size.width - padPx * 2f).coerceAtLeast(1f)
+                        val next = ((change.position.x - padPx) / usable).coerceIn(0f, 1f)
+                        displayValue = next
+                        latestOnValueChange(next)
+                    },
+                )
             },
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val pad = 12.dp.toPx()
-            val usable = (size.width - pad * 2f).coerceAtLeast(1f)
+            val usable = (size.width - padPx * 2f).coerceAtLeast(1f)
             val cy = size.height / 2f
-            val trackH = 6.dp.toPx()
+            val shown = displayValue
 
-            // Recessed track
+            // Frosted recessed track
             drawRoundRect(
-                color = StudioTrackRecess,
-                topLeft = Offset(pad, cy - trackH / 2f),
-                size = Size(usable, trackH),
-                cornerRadius = CornerRadius(trackH / 2f, trackH / 2f),
+                color = colors.trackRecess,
+                topLeft = Offset(padPx, cy - trackHPx / 2f),
+                size = Size(usable, trackHPx),
+                cornerRadius = trackCorner,
             )
 
             if (isDualBlend) {
+                val midColor = if (colors.isDark) Color(0xFF94A3B8) else Color(0xFFCBD5E1)
                 drawRoundRect(
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(StudioCyan, Color(0xFF94A3B8), StudioAmber),
-                        startX = pad,
-                        endX = pad + usable,
+                    brush = dualBrushCache.get(
+                        padPx,
+                        usable,
+                        colors.accentCyan,
+                        midColor,
+                        colors.accentAmber,
+                        colors.isDark,
                     ),
-                    topLeft = Offset(pad, cy - trackH / 2f),
-                    size = Size(usable, trackH),
-                    cornerRadius = CornerRadius(trackH / 2f, trackH / 2f),
+                    topLeft = Offset(padPx, cy - trackHPx / 2f),
+                    size = Size(usable, trackHPx),
+                    cornerRadius = trackCorner,
                 )
             } else {
                 drawRoundRect(
-                    color = accentColor,
-                    topLeft = Offset(pad, cy - trackH / 2f),
-                    size = Size(usable * clamped, trackH),
-                    cornerRadius = CornerRadius(trackH / 2f, trackH / 2f),
+                    color = resolvedAccent,
+                    topLeft = Offset(padPx, cy - trackHPx / 2f),
+                    size = Size(usable * shown, trackHPx),
+                    cornerRadius = trackCorner,
                 )
             }
 
             drawRoundRect(
-                color = StudioBorderStrong.copy(alpha = 0.7f),
-                topLeft = Offset(pad, cy - trackH / 2f),
-                size = Size(usable, trackH),
-                cornerRadius = CornerRadius(trackH / 2f, trackH / 2f),
-                style = Stroke(width = 1f),
+                color = colors.trackOutline,
+                topLeft = Offset(padPx, cy - trackHPx / 2f),
+                size = Size(usable, trackHPx),
+                cornerRadius = trackCorner,
+                style = trackStroke,
             )
 
-            // Studio thumb knob
-            val tx = pad + usable * clamped
-            val r = 10.dp.toPx()
+            // Crystal glass thumb knob
+            val tx = padPx + usable * shown
+            val r = thumbBaseRPx * thumbScale
             drawCircle(
-                color = Color.Black.copy(alpha = 0.55f),
-                radius = r + 1.dp.toPx(),
-                center = Offset(tx, cy + 1.5.dp.toPx()),
+                color = colors.glassShadow,
+                radius = r + thumbShadowPadPx,
+                center = Offset(tx, cy + thumbShadowOffsetPx),
             )
-            drawCircle(
-                brush = Brush.verticalGradient(
-                    colors = listOf(FaderCapTop, FaderCapBottom),
-                    startY = cy - r,
-                    endY = cy + r,
-                ),
-                radius = r,
-                center = Offset(tx, cy),
-            )
+            translate(top = cy) {
+                drawCircle(
+                    brush = thumbBrush,
+                    radius = r,
+                    center = Offset(tx, 0f),
+                )
+            }
             val thumbRing = if (isDualBlend) {
-                if (clamped < 0.5f) StudioCyan else StudioAmberBright
+                lerp(colors.accentCyan, colors.accentAmberBright, shown)
             } else {
-                accentColor
+                resolvedAccent
             }
             drawCircle(
                 color = thumbRing,
                 radius = r,
                 center = Offset(tx, cy),
-                style = Stroke(width = 2.dp.toPx()),
+                style = thumbRingStroke,
             )
+            // Tiny top specular crescent dot inside glass knob
             drawCircle(
-                color = StudioTextPrimary,
-                radius = 2.8.dp.toPx(),
+                color = if (colors.isDark) Color.White.copy(alpha = 0.92f) else thumbRing,
+                radius = thumbDotRPx,
                 center = Offset(tx, cy),
             )
         }
@@ -173,7 +259,7 @@ fun StudioSlider(
 }
 
 /**
- * Compact dark studio segmented control (e.g. 1 EQ / Dual EQ, Test Slider / Phone Volume).
+ * Liquid glass segmented control with smooth 120 Hz color transitions.
  */
 @Composable
 fun StudioSegmentedToggle(
@@ -181,33 +267,51 @@ fun StudioSegmentedToggle(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    activeColor: Color = StudioAmber,
+    activeColor: Color? = null,
     testTagPrefix: String = "segment",
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val colors = StudioTheme.colors
+    val resolvedAccent = activeColor ?: colors.accentAmber
     Row(
         modifier = modifier
-            .clip(shape)
-            .background(StudioSurface)
-            .border(1.dp, StudioBorder, shape)
+            .liquidGlassSurface(colors = colors, cornerRadius = 16.dp)
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         options.forEachIndexed { idx, label ->
             val selected = idx == selectedIndex
+            val interactionSource = remember { MutableInteractionSource() }
+            val fgColor by animateColorAsState(
+                targetValue = if (selected) resolvedAccent else colors.textMuted,
+                animationSpec = StudioMotion.ColorSpring,
+                label = "segment_fg_$idx",
+            )
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
+                    .studioPressScale(interactionSource, pressedScale = 0.95f)
                     .height(32.dp)
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(if (selected) activeColor.copy(alpha = 0.16f) else Color.Transparent)
                     .then(
-                        if (selected) Modifier.border(1.dp, activeColor.copy(alpha = 0.55f), RoundedCornerShape(7.dp))
-                        else Modifier
+                        if (selected) {
+                            Modifier.liquidGlassSurface(
+                                colors = colors,
+                                cornerRadius = 13.dp,
+                                raised = true,
+                                tintOverride = resolvedAccent,
+                                borderOverride = resolvedAccent,
+                            )
+                        } else {
+                            Modifier
+                        }
                     )
-                    .clickable { onSelect(idx) }
-                    .padding(horizontal = 8.dp)
+                    .clip(RoundedCornerShape(13.dp))
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        onClick = { onSelect(idx) },
+                    )
+                    .padding(horizontal = 10.dp)
                     .testTag("${testTagPrefix}_$idx"),
                 contentAlignment = Alignment.Center,
             ) {
@@ -216,7 +320,7 @@ fun StudioSegmentedToggle(
                     fontFamily = DmSansFontFamily,
                     fontSize = 11.5.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (selected) activeColor else StudioTextMuted,
+                    color = fgColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -226,7 +330,7 @@ fun StudioSegmentedToggle(
 }
 
 /**
- * Tactile dark hardware studio button with icon, label, and optional active indicator.
+ * Tactile Liquid Glass button with icon, label, and optional active accent tint.
  */
 @Composable
 fun StudioActionButton(
@@ -235,35 +339,38 @@ fun StudioActionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     isActive: Boolean = false,
-    accentColor: Color = StudioAmber,
+    accentColor: Color? = null,
     filledWhenActive: Boolean = false,
     testTagName: String = "studio_button",
 ) {
-    val shape = RoundedCornerShape(10.dp)
-    val bgColor = when {
-        isActive && filledWhenActive -> accentColor
-        isActive -> accentColor.copy(alpha = 0.14f)
-        else -> StudioSurfaceRaised
-    }
-    val borderColor = when {
-        isActive -> accentColor.copy(alpha = if (filledWhenActive) 1f else 0.6f)
-        else -> StudioBorderStrong
-    }
-    val fgColor = when {
-        isActive && filledWhenActive -> StudioCanvas
-        isActive -> accentColor
-        else -> StudioText
-    }
+    val colors = StudioTheme.colors
+    val resolvedAccent = accentColor ?: colors.accentAmber
+    val interactionSource = remember { MutableInteractionSource() }
+    val fgColor by animateColorAsState(
+        targetValue = when {
+            isActive && filledWhenActive -> if (colors.isDark) Color(0xFF0A0F18) else Color.White
+            isActive -> resolvedAccent
+            else -> colors.text
+        },
+        animationSpec = StudioMotion.ColorSpring,
+        label = "action_btn_fg",
+    )
 
     Row(
         modifier = modifier
             .minimumInteractiveComponentSize()
+            .studioPressScale(interactionSource, pressedScale = 0.96f)
             .height(38.dp)
-            .clip(shape)
-            .background(bgColor)
-            .border(1.dp, borderColor, shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp)
+            .liquidGlassSurface(
+                colors = colors,
+                cornerRadius = 19.dp,
+                raised = true,
+                tintOverride = if (isActive) resolvedAccent else null,
+                borderOverride = if (isActive) resolvedAccent else null,
+            )
+            .clip(RoundedCornerShape(19.dp))
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 14.dp)
             .testTag(testTagName),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,

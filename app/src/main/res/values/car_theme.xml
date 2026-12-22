@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="car_accent_green">#22C55E</color>
+    <color name="car_accent_green_dark">#16A34A</color>
+    <color name="car_accent_cyan">#38BDF8</color>
+    <color name="car_accent_cyan_dark">#0284C7</color>
+
+    <style name="CarAppTheme">
+        <item name="carColorPrimary">@color/car_accent_green</item>
+        <item name="carColorPrimaryDark">@color/car_accent_green_dark</item>
+        <item name="carColorSecondary">@color/car_accent_cyan</item>
+        <item name="carColorSecondaryDark">@color/car_accent_cyan_dark</item>
+    </style>
+</resources>

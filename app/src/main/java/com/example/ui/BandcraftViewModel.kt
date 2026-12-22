@@ -3,98 +3,139 @@ package com.example.ui
 import android.app.Application
 import android.content.Context
 import android.media.AudioManager
-import android.net.Uri
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.audio.BandcraftAudioEngine
+import com.example.audio.AudioOutputMonitor
+import com.example.audio.VolumeDbUtils
 import com.example.data.EqPreferences
-import com.example.model.AudioSource
 import com.example.model.BAND_COUNT
 import com.example.model.BlendSource
-import com.example.model.DEFAULT_EQ1_SEED
+import com.example.model.ConnectedAudioDevice
+import com.example.model.DevicePresetLink
+import com.example.model.EqPreset
 import com.example.model.EqSlot
 import com.example.model.EqState
 import com.example.model.GAIN_MAX
 import com.example.model.GAIN_MIN
+import com.example.model.PresetMode
 import com.example.model.ServiceStatus
+import com.example.service.EqTileService
 import com.example.service.GlobalEqService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
-import kotlin.math.ln
-import kotlin.math.pow
 
+@Immutable
 data class BandcraftUiState(
     val eq: EqState = EqState(),
-    val isPlaying: Boolean = false,
-    val source: AudioSource = AudioSource.DEMO,
-    val sineFreqHz: Float = 440f,
-    val fileName: String? = null,
-    val filePositionSec: Double = 0.0,
-    val fileDurationSec: Double = 0.0,
-    val fileLoop: Boolean = true,
-    val fileError: String? = null,
-    val spectrumBins: FloatArray = FloatArray(1024) { -90f },
     val serviceStatus: ServiceStatus = ServiceStatus(),
     val deviceVolumeStep: Int = 10,
     val deviceVolumeMax: Int = 15,
-    val spectrumTick: Long = 0L,
+    val deviceVolumeDb: Float = -10f,
+    val deviceVolumeDbLabel: String = "-10.0 dB",
+    val presets: List<EqPreset> = emptyList(),
+    val activePresetId: String? = null,
+    val hasUnsavedEdits: Boolean = false,
+    val connectedDevice: ConnectedAudioDevice = ConnectedAudioDevice.PhoneSpeaker,
+    val deviceLinks: List<DevicePresetLink> = emptyList(),
 ) {
     val sampleRate: Int get() = 48000
+
+    fun currentModePresets(): List<EqPreset> {
+        val targetMode = if (eq.dualMode) PresetMode.DUAL else PresetMode.SINGLE
+        return presets.filter { it.mode == targetMode }
+    }
+
+    fun currentDeviceLink(): DevicePresetLink? =
+        deviceLinks.firstOrNull { it.deviceKey == connectedDevice.key }
+
+    fun linkedPresetForCurrentDevice(): EqPreset? {
+        val link = currentDeviceLink() ?: return null
+        return presets.firstOrNull { it.id == link.presetId }
+    }
 }
 
 class BandcraftViewModel(application: Application) : AndroidViewModel(application) {
 
     private val context: Context = application.applicationContext
     private val prefs = EqPreferences(context)
-    private val audioEngine = BandcraftAudioEngine(context)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     private val _uiState = MutableStateFlow(BandcraftUiState())
     val uiState: StateFlow<BandcraftUiState> = _uiState.asStateFlow()
 
+    private val vmCreatedAtMs = System.currentTimeMillis()
     private var hasBootedService = false
+    private var sawServiceRunning = false
+    private var lastAutoEventTs = vmCreatedAtMs
+    private var persistJob: Job? = null
+    private val persistDirty = AtomicBoolean(false)
+    private val audioOutputMonitor: AudioOutputMonitor
 
     init {
-        val loaded = prefs.load()
-        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
-        val initialBlend = if (loaded.dualMode && loaded.blendSource == BlendSource.VOLUME) {
-            curVol.toFloat() / maxVol.toFloat()
+        val loaded = GlobalEqService.currentStateSnapshot() ?: prefs.load()
+        val loadedPresets = prefs.loadPresets()
+        val loadedLinks = prefs.loadDeviceLinks()
+        val loadedActivePresetId = prefs.loadActivePresetId()
+            ?.takeIf { id -> loadedPresets.any { it.id == id } }
+        val loadedUnsaved = prefs.loadHasUnsavedEdits()
+
+        audioOutputMonitor = AudioOutputMonitor(context) { device ->
+            onAudioDeviceSwitched(device)
+        }
+        val detectedDevice = audioOutputMonitor.refreshNow(forceNotify = false)
+        // Always sync lastDeviceKey to the current device on startup so reopening never
+        // triggers a false device-switch that would overwrite the user's unsaved edits.
+        prefs.saveLastDeviceKey(detectedDevice.key)
+
+        val volReading = VolumeDbUtils.read(audioManager, detectedDevice.kind)
+        val initialBlend = if (loaded.dualMode) {
+            volReading.normalizedRatio
         } else {
             loaded.eqBlend
         }
-        val initialEq = loaded.copy(eqBlend = initialBlend)
+        val initialEq = loaded.copy(
+            blendSource = BlendSource.VOLUME,
+            eqBlend = initialBlend,
+        )
 
-        audioEngine.eqEnabled = initialEq.eqEnabled
-        audioEngine.updateBands(initialEq.effectiveGains())
-        audioEngine.onFilePlaybackEnded = {
-            _uiState.update { it.copy(isPlaying = false, filePositionSec = it.fileDurationSec) }
-        }
+        GlobalEqService.pushLiveState(initialEq, immediate = true, updateNotif = false)
 
         _uiState.value = BandcraftUiState(
             eq = initialEq,
             serviceStatus = GlobalEqService.status.value.copy(
                 notificationsAllowed = GlobalEqService.areNotificationsAllowed(context)
             ),
-            deviceVolumeStep = curVol,
-            deviceVolumeMax = maxVol,
+            deviceVolumeStep = volReading.step,
+            deviceVolumeMax = volReading.maxStep,
+            deviceVolumeDb = volReading.currentDb,
+            deviceVolumeDbLabel = volReading.formatLabel(),
+            presets = loadedPresets,
+            activePresetId = loadedActivePresetId,
+            hasUnsavedEdits = loadedUnsaved,
+            connectedDevice = detectedDevice,
+            deviceLinks = loadedLinks,
         )
 
+        audioOutputMonitor.start()
         observeServiceFlows()
-        startVisualTicker()
     }
 
     fun bootGlobalServiceOnce() {
         if (hasBootedService) return
         hasBootedService = true
-        if (!GlobalEqService.status.value.running) {
-            GlobalEqService.start(context)
+        val eq = _uiState.value.eq
+        if (eq.eqEnabled && !GlobalEqService.status.value.running) {
+            GlobalEqService.start(context, initialState = eq)
         }
     }
 
@@ -106,26 +147,45 @@ class BandcraftViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             )
         }
+        refreshAudioDevice()
+    }
+
+    fun refreshAudioDevice() {
+        val detected = audioOutputMonitor.refreshNow(forceNotify = false)
+        _uiState.update { it.copy(connectedDevice = detected) }
+        GlobalEqService.refreshConnectedDevice()
     }
 
     fun refreshHardwareVolume() {
-        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
-        val ratio = curVol.toFloat() / maxVol.toFloat()
+        val deviceKind = _uiState.value.connectedDevice.kind
+        val reading = VolumeDbUtils.read(audioManager, deviceKind)
+        val ratio = reading.normalizedRatio
+        val label = reading.formatLabel()
         _uiState.update { current ->
-            val nextEq = if (current.eq.dualMode && current.eq.blendSource == BlendSource.VOLUME) {
-                current.eq.copy(eqBlend = ratio)
+            val nextEq = if (current.eq.dualMode && abs(current.eq.eqBlend - ratio) > 0.002f) {
+                current.eq.copy(blendSource = BlendSource.VOLUME, eqBlend = ratio)
             } else {
                 current.eq
             }
             if (nextEq != current.eq) {
-                applyEq(nextEq, persist = true, notifyService = true)
+                GlobalEqService.pushLiveState(nextEq, immediate = false, updateNotif = false)
+                schedulePersist()
             }
-            current.copy(
-                eq = nextEq,
-                deviceVolumeStep = curVol,
-                deviceVolumeMax = maxVol,
-            )
+            if (current.deviceVolumeStep == reading.step &&
+                current.deviceVolumeMax == reading.maxStep &&
+                current.deviceVolumeDbLabel == label &&
+                nextEq == current.eq
+            ) {
+                current
+            } else {
+                current.copy(
+                    eq = nextEq,
+                    deviceVolumeStep = reading.step,
+                    deviceVolumeMax = reading.maxStep,
+                    deviceVolumeDb = reading.currentDb,
+                    deviceVolumeDbLabel = label,
+                )
+            }
         }
     }
 
@@ -133,70 +193,67 @@ class BandcraftViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { current ->
             val eq = current.eq
             if (eq.dualMode == enableDual) return@update current
-            var nextEq1 = eq.eq1Gains
-            var nextInit = eq.hasInitializedDual
-            if (enableDual && !eq.hasInitializedDual && eq.isSlotFlat(EqSlot.EQ1) && eq.isSlotFlat(EqSlot.EQ2)) {
-                nextEq1 = DEFAULT_EQ1_SEED.toList()
-                nextInit = true
-            }
-            val nextBlend = if (enableDual && eq.blendSource == BlendSource.VOLUME) {
-                current.deviceVolumeStep.toFloat() / current.deviceVolumeMax.coerceAtLeast(1).toFloat()
+            val nextBlend = if (enableDual) {
+                VolumeDbUtils.read(audioManager, current.connectedDevice.kind).normalizedRatio
             } else {
                 eq.eqBlend
             }
             val updated = eq.copy(
                 dualMode = enableDual,
                 activeSlot = if (enableDual) eq.activeSlot else EqSlot.EQ1,
-                eq1Gains = nextEq1,
+                blendSource = BlendSource.VOLUME,
                 eqBlend = nextBlend,
-                hasInitializedDual = nextInit,
+                hasInitializedDual = true,
             )
-            applyEq(updated, persist = true, notifyService = true)
-            current.copy(eq = updated)
+            persistImmediately(updated, unsaved = true)
+            GlobalEqService.pushLiveState(updated, immediate = true, updateNotif = true)
+            current.copy(eq = updated, hasUnsavedEdits = true)
         }
     }
 
     fun togglePower() {
-        _uiState.update { current ->
-            val updated = current.eq.copy(eqEnabled = !current.eq.eqEnabled)
-            applyEq(updated, persist = true, notifyService = true)
-            current.copy(eq = updated)
+        val nextEnabled = !_uiState.value.eq.eqEnabled
+        val updated = _uiState.value.eq.copy(eqEnabled = nextEnabled)
+        _uiState.update { it.copy(eq = updated) }
+        persistImmediately(updated, unsaved = _uiState.value.hasUnsavedEdits)
+
+        GlobalEqService.pushLiveState(updated, immediate = true, updateNotif = true)
+        if (nextEnabled && !GlobalEqService.status.value.running) {
+            GlobalEqService.start(context, initialState = updated)
         }
+        EqTileService.requestTileUpdate(context)
     }
 
     fun selectSlot(slot: EqSlot) {
-        _uiState.update { it.copy(eq = it.eq.copy(activeSlot = slot)) }
-    }
-
-    fun setBlendSource(source: BlendSource) {
         _uiState.update { current ->
-            val nextBlend = if (source == BlendSource.VOLUME) {
-                current.deviceVolumeStep.toFloat() / current.deviceVolumeMax.coerceAtLeast(1).toFloat()
-            } else {
-                current.eq.eqBlend
-            }
-            val updated = current.eq.copy(blendSource = source, eqBlend = nextBlend)
-            applyEq(updated, persist = true, notifyService = true)
+            if (current.eq.activeSlot == slot) return@update current
+            val updated = current.eq.copy(activeSlot = slot)
+            persistImmediately(updated, unsaved = current.hasUnsavedEdits)
+            GlobalEqService.notifyUiChanged()
             current.copy(eq = updated)
         }
     }
 
     fun setEqBlend(blend: Float) {
         val clamped = blend.coerceIn(0f, 1f)
+        val deviceKind = _uiState.value.connectedDevice.kind
+        val targetStep = VolumeDbUtils.stepForRatio(audioManager, clamped, deviceKind)
+        if (targetStep != _uiState.value.deviceVolumeStep) {
+            runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetStep, 0) }
+        }
+        val reading = VolumeDbUtils.read(audioManager, deviceKind)
+        val exactRatio = if (abs(reading.normalizedRatio - clamped) < 0.01f) clamped else reading.normalizedRatio
         _uiState.update { current ->
-            val updated = current.eq.copy(eqBlend = clamped)
-            // If user drags slider while in Phone Volume mode, adjust STREAM_MUSIC smoothly
-            if (current.eq.blendSource == BlendSource.VOLUME) {
-                val maxVol = current.deviceVolumeMax.coerceAtLeast(1)
-                val step = (clamped * maxVol).toInt().coerceIn(0, maxVol)
-                runCatching {
-                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, step, 0)
-                }
-                applyEq(updated, persist = true, notifyService = true)
-                return@update current.copy(eq = updated, deviceVolumeStep = step)
-            }
-            applyEq(updated, persist = true, notifyService = true)
-            current.copy(eq = updated)
+            val updated = current.eq.copy(blendSource = BlendSource.VOLUME, eqBlend = exactRatio)
+            GlobalEqService.pushLiveState(updated, immediate = false, updateNotif = false)
+            schedulePersist()
+            current.copy(
+                eq = updated,
+                deviceVolumeStep = reading.step,
+                deviceVolumeMax = reading.maxStep,
+                deviceVolumeDb = reading.currentDb,
+                deviceVolumeDbLabel = reading.formatLabel(),
+            )
         }
     }
 
@@ -205,6 +262,9 @@ class BandcraftViewModel(application: Application) : AndroidViewModel(applicatio
         val clamped = gainDb.coerceIn(GAIN_MIN, GAIN_MAX)
         _uiState.update { current ->
             val eq = current.eq
+            val prev = if (eq.dualMode && eq.activeSlot == EqSlot.EQ2) eq.eq2Gains else eq.eq1Gains
+            if (abs(prev[bandIndex] - clamped) < 0.02f) return@update current
+
             val updated = if (eq.dualMode && eq.activeSlot == EqSlot.EQ2) {
                 val list = eq.eq2Gains.toMutableList()
                 list[bandIndex] = clamped
@@ -214,13 +274,25 @@ class BandcraftViewModel(application: Application) : AndroidViewModel(applicatio
                 list[bandIndex] = clamped
                 eq.copy(eq1Gains = list)
             }
-            applyEq(updated, persist = true, notifyService = true)
-            current.copy(eq = updated)
+            GlobalEqService.pushLiveState(updated, immediate = false, updateNotif = false)
+            schedulePersist()
+            current.copy(eq = updated, hasUnsavedEdits = true)
         }
     }
 
+    fun commitGesturePersist() {
+        val snapshot = _uiState.value
+        GlobalEqService.pushLiveState(snapshot.eq, immediate = true, updateNotif = false)
+        persistDirty.set(false)
+        prefs.save(snapshot.eq, synchronous = false)
+        prefs.saveHasUnsavedEdits(snapshot.hasUnsavedEdits, synchronous = false)
+        GlobalEqService.notifyUiChanged()
+    }
+
     fun resetBand(bandIndex: Int) {
+        if (bandIndex !in 0 until BAND_COUNT) return
         setBandGain(bandIndex, 0f)
+        commitGesturePersist()
     }
 
     fun toggleBandMute(bandIndex: Int) {
@@ -229,22 +301,32 @@ class BandcraftViewModel(application: Application) : AndroidViewModel(applicatio
             val mutes = current.eq.bandMuted.toMutableList()
             mutes[bandIndex] = !mutes[bandIndex]
             val updated = current.eq.copy(bandMuted = mutes)
-            applyEq(updated, persist = true, notifyService = true)
-            current.copy(eq = updated)
+            persistImmediately(updated, unsaved = true)
+            GlobalEqService.pushLiveState(updated, immediate = true, updateNotif = false)
+            current.copy(eq = updated, hasUnsavedEdits = true)
         }
     }
 
-    fun copyActiveSlotToOther() {
+    fun setInputGain(gainDb: Float) {
+        val clamped = gainDb.coerceIn(GAIN_MIN, GAIN_MAX)
         _uiState.update { current ->
             val eq = current.eq
-            val updated = if (eq.activeSlot == EqSlot.EQ1) {
-                eq.copy(eq2Gains = eq.eq1Gains.toList())
+            val prev = if (eq.dualMode && eq.activeSlot == EqSlot.EQ2) eq.eq2InputGainDb else eq.eq1InputGainDb
+            if (abs(prev - clamped) < 0.02f) return@update current
+            val updated = if (eq.dualMode && eq.activeSlot == EqSlot.EQ2) {
+                eq.copy(eq2InputGainDb = clamped)
             } else {
-                eq.copy(eq1Gains = eq.eq2Gains.toList())
+                eq.copy(eq1InputGainDb = clamped)
             }
-            applyEq(updated, persist = true, notifyService = true)
-            current.copy(eq = updated)
+            GlobalEqService.pushLiveState(updated, immediate = false, updateNotif = false)
+            schedulePersist()
+            current.copy(eq = updated, hasUnsavedEdits = true)
         }
+    }
+
+    fun resetInputGain() {
+        setInputGain(0f)
+        commitGesturePersist()
     }
 
     fun resetActiveSlot() {
@@ -252,108 +334,228 @@ class BandcraftViewModel(application: Application) : AndroidViewModel(applicatio
             val eq = current.eq
             val flat = List(BAND_COUNT) { 0f }
             val updated = if (eq.dualMode && eq.activeSlot == EqSlot.EQ2) {
-                eq.copy(eq2Gains = flat)
+                eq.copy(eq2Gains = flat, eq2InputGainDb = 0f)
             } else {
-                eq.copy(eq1Gains = flat, bandMuted = List(BAND_COUNT) { false })
+                eq.copy(eq1Gains = flat, eq1InputGainDb = 0f, bandMuted = List(BAND_COUNT) { false })
             }
-            applyEq(updated, persist = true, notifyService = true)
-            current.copy(eq = updated)
+            persistImmediately(updated, unsaved = true)
+            prefs.saveActivePresetId(null, synchronous = false)
+            GlobalEqService.pushLiveState(updated, immediate = true, updateNotif = true)
+            current.copy(eq = updated, activePresetId = null, hasUnsavedEdits = true)
         }
     }
 
-    fun togglePlayStop() {
-        if (audioEngine.isPlaying()) {
-            audioEngine.stop()
-            _uiState.update { it.copy(isPlaying = false) }
+    fun savePreset(rawName: String) {
+        val trimmed = rawName.trim()
+        if (trimmed.isEmpty()) return
+        _uiState.update { current ->
+            val eq = current.eq
+            val mode = if (eq.dualMode) PresetMode.DUAL else PresetMode.SINGLE
+            val newPreset = EqPreset(
+                id = UUID.randomUUID().toString(),
+                name = trimmed,
+                mode = mode,
+                eq1Gains = eq.eq1Gains.toList(),
+                eq2Gains = if (mode == PresetMode.DUAL) eq.eq2Gains.toList() else List(BAND_COUNT) { 0f },
+                eq1InputGainDb = eq.eq1InputGainDb,
+                eq2InputGainDb = if (mode == PresetMode.DUAL) eq.eq2InputGainDb else 0f,
+                bandMuted = eq.bandMuted.toList(),
+                blendSource = BlendSource.VOLUME,
+                eqBlend = eq.eqBlend,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            val nextPresets = current.presets + newPreset
+            prefs.savePresets(nextPresets)
+            prefs.saveActivePresetId(newPreset.id, synchronous = false)
+            prefs.saveHasUnsavedEdits(false, synchronous = false)
+            GlobalEqService.notifyUiChanged()
+            current.copy(presets = nextPresets, activePresetId = newPreset.id, hasUnsavedEdits = false)
+        }
+    }
+
+    fun applyPreset(presetId: String) {
+        val current = _uiState.value
+        val preset = current.presets.firstOrNull { it.id == presetId } ?: return
+        val liveRatio = VolumeDbUtils.read(audioManager, current.connectedDevice.kind).normalizedRatio
+        val updatedEq = preset.applyTo(current.eq, liveRatio)
+        persistImmediately(updatedEq, unsaved = false)
+        prefs.saveActivePresetId(preset.id, synchronous = false)
+        GlobalEqService.pushLiveState(updatedEq, immediate = true, updateNotif = true)
+        _uiState.update { it.copy(eq = updatedEq, activePresetId = preset.id, hasUnsavedEdits = false) }
+    }
+
+    fun updatePresetWithCurrent(presetId: String) {
+        _uiState.update { current ->
+            val existing = current.presets.firstOrNull { it.id == presetId } ?: return@update current
+            val eq = current.eq
+            val isDual = existing.mode == PresetMode.DUAL
+            val updatedPreset = existing.copy(
+                eq1Gains = eq.eq1Gains.toList(),
+                eq2Gains = if (isDual) eq.eq2Gains.toList() else existing.eq2Gains,
+                eq1InputGainDb = eq.eq1InputGainDb,
+                eq2InputGainDb = if (isDual) eq.eq2InputGainDb else existing.eq2InputGainDb,
+                bandMuted = eq.bandMuted.toList(),
+                blendSource = BlendSource.VOLUME,
+                eqBlend = if (isDual) eq.eqBlend else existing.eqBlend,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            val nextPresets = current.presets.map { if (it.id == presetId) updatedPreset else it }
+            prefs.savePresets(nextPresets)
+            prefs.saveActivePresetId(presetId, synchronous = false)
+            prefs.saveHasUnsavedEdits(false, synchronous = false)
+            GlobalEqService.notifyUiChanged()
+            current.copy(presets = nextPresets, activePresetId = presetId, hasUnsavedEdits = false)
+        }
+    }
+
+    fun renamePreset(presetId: String, rawNewName: String) {
+        val trimmed = rawNewName.trim()
+        if (trimmed.isEmpty()) return
+        _uiState.update { current ->
+            val nextPresets = current.presets.map {
+                if (it.id == presetId) it.copy(name = trimmed, updatedAtMs = System.currentTimeMillis()) else it
+            }
+            prefs.savePresets(nextPresets)
+            GlobalEqService.notifyUiChanged()
+            current.copy(presets = nextPresets)
+        }
+    }
+
+    fun deletePreset(presetId: String) {
+        _uiState.update { current ->
+            val nextPresets = current.presets.filterNot { it.id == presetId }
+            val nextLinks = current.deviceLinks.filterNot { it.presetId == presetId }
+            val nextActive = if (current.activePresetId == presetId) null else current.activePresetId
+            prefs.savePresets(nextPresets)
+            prefs.saveDeviceLinks(nextLinks)
+            prefs.saveActivePresetId(nextActive, synchronous = false)
+            GlobalEqService.notifyUiChanged()
+            current.copy(
+                presets = nextPresets,
+                deviceLinks = nextLinks,
+                activePresetId = nextActive,
+            )
+        }
+    }
+
+    fun linkPresetToCurrentDevice(presetId: String) {
+        val current = _uiState.value
+        val preset = current.presets.firstOrNull { it.id == presetId } ?: return
+        val device = current.connectedDevice
+        val newLink = DevicePresetLink(
+            deviceKey = device.key,
+            deviceName = device.displayLabel(),
+            deviceKind = device.kind,
+            presetId = preset.id,
+        )
+        val nextLinks = current.deviceLinks.filterNot { it.deviceKey == device.key } + newLink
+        prefs.saveDeviceLinks(nextLinks)
+
+        val liveRatio = VolumeDbUtils.read(audioManager, device.kind).normalizedRatio
+        val updatedEq = preset.applyTo(current.eq, liveRatio)
+        persistImmediately(updatedEq, unsaved = false)
+        prefs.saveActivePresetId(preset.id, synchronous = false)
+        GlobalEqService.pushLiveState(updatedEq, immediate = true, updateNotif = true)
+
+        _uiState.update {
+            it.copy(
+                eq = updatedEq,
+                deviceLinks = nextLinks,
+                activePresetId = preset.id,
+                hasUnsavedEdits = false,
+            )
+        }
+    }
+
+    fun unlinkDevice(deviceKey: String) {
+        _uiState.update { current ->
+            val nextLinks = current.deviceLinks.filterNot { it.deviceKey == deviceKey }
+            prefs.saveDeviceLinks(nextLinks)
+            GlobalEqService.notifyUiChanged()
+            current.copy(deviceLinks = nextLinks)
+        }
+    }
+
+    private fun onAudioDeviceSwitched(device: ConnectedAudioDevice) {
+        val current = _uiState.value
+        val previousKey = prefs.loadLastDeviceKey() ?: current.connectedDevice.key
+        if (device.key == previousKey) {
+            if (device.key != current.connectedDevice.key || device.name != current.connectedDevice.name) {
+                _uiState.update { it.copy(connectedDevice = device) }
+            }
+            return
+        }
+        prefs.saveLastDeviceKey(device.key)
+
+        // Never overwrite unsaved manual edits when a device reconnects or changes route.
+        val matchedLink = current.deviceLinks.firstOrNull { it.deviceKey == device.key }
+        val matchedPreset = matchedLink?.let { link ->
+            current.presets.firstOrNull { it.id == link.presetId }
+        }
+        if (matchedPreset != null && !current.hasUnsavedEdits) {
+            val liveRatio = VolumeDbUtils.read(audioManager, device.kind).normalizedRatio
+            val updatedEq = matchedPreset.applyTo(current.eq, liveRatio)
+            persistImmediately(updatedEq, unsaved = false)
+            prefs.saveActivePresetId(matchedPreset.id, synchronous = false)
+            GlobalEqService.pushLiveState(updatedEq, immediate = true, updateNotif = true)
+            _uiState.update {
+                it.copy(
+                    connectedDevice = device,
+                    eq = updatedEq,
+                    activePresetId = matchedPreset.id,
+                    hasUnsavedEdits = false,
+                )
+            }
         } else {
-            audioEngine.currentSource = _uiState.value.source
-            audioEngine.eqEnabled = _uiState.value.eq.eqEnabled
-            audioEngine.updateBands(_uiState.value.eq.effectiveGains())
-            audioEngine.start()
-            _uiState.update { it.copy(isPlaying = true, fileError = null) }
+            _uiState.update { it.copy(connectedDevice = device) }
         }
     }
 
-    fun selectSource(source: AudioSource) {
-        if (source == AudioSource.FILE && !audioEngine.hasLoadedFile()) return
-        audioEngine.currentSource = source
-        _uiState.update { it.copy(source = source, fileError = null) }
+    fun flushPendingPersist() {
+        persistJob?.cancel()
+        persistDirty.set(false)
+        val snapshot = _uiState.value
+        prefs.save(snapshot.eq, synchronous = true)
+        prefs.saveHasUnsavedEdits(snapshot.hasUnsavedEdits, synchronous = true)
     }
 
-    fun setSineFrequencyNorm(norm: Float) {
-        val t = norm.coerceIn(0f, 1f).toDouble()
-        val freq = (20.0 * (20000.0 / 20.0).pow(t)).toFloat().coerceIn(20f, 20000f)
-        audioEngine.sineFrequencyHz = freq
-        _uiState.update { it.copy(sineFreqHz = freq) }
-    }
-
-    fun sineFrequencyNorm(): Float {
-        val f = _uiState.value.sineFreqHz.toDouble().coerceIn(20.0, 20000.0)
-        return (ln(f / 20.0) / ln(20000.0 / 20.0)).toFloat().coerceIn(0f, 1f)
-    }
-
-    fun loadAudioFile(uri: Uri) {
-        viewModelScope.launch {
-            val (ok, name, duration) = audioEngine.loadAudioFile(uri)
-            if (ok) {
-                audioEngine.currentSource = AudioSource.FILE
-                if (!audioEngine.isPlaying()) {
-                    audioEngine.start()
-                }
-                _uiState.update {
-                    it.copy(
-                        source = AudioSource.FILE,
-                        fileName = name,
-                        fileDurationSec = duration,
-                        filePositionSec = 0.0,
-                        fileError = null,
-                        isPlaying = true,
-                    )
-                }
-            } else {
-                _uiState.update { it.copy(fileError = name) }
+    private fun schedulePersist() {
+        persistDirty.set(true)
+        if (persistJob?.isActive == true) return
+        persistJob = viewModelScope.launch(Dispatchers.IO) {
+            while (persistDirty.getAndSet(false)) {
+                delay(PERSIST_DEBOUNCE_MS)
+                val snapshot = _uiState.value
+                prefs.save(snapshot.eq, synchronous = true)
+                prefs.saveHasUnsavedEdits(snapshot.hasUnsavedEdits, synchronous = true)
             }
         }
     }
 
-    fun seekFileNorm(norm: Float) {
-        val duration = _uiState.value.fileDurationSec
-        if (duration <= 0.0) return
-        val target = duration * norm.coerceIn(0f, 1f).toDouble()
-        audioEngine.seekFile(target)
-        _uiState.update { it.copy(filePositionSec = target) }
-    }
-
-    fun toggleFileLoop() {
-        val next = !_uiState.value.fileLoop
-        audioEngine.setFileLoop(next)
-        _uiState.update { it.copy(fileLoop = next) }
-    }
-
-    fun toggleGlobalService() {
-        if (GlobalEqService.status.value.running) {
-            GlobalEqService.stop(context)
-        } else {
-            GlobalEqService.start(context)
-        }
-    }
-
-    private fun applyEq(eq: EqState, persist: Boolean, notifyService: Boolean) {
-        audioEngine.eqEnabled = eq.eqEnabled
-        audioEngine.updateBands(eq.effectiveGains())
-        if (persist) prefs.save(eq)
-        if (notifyService) GlobalEqService.notifyStateUpdated(context)
+    private fun persistImmediately(eq: EqState, unsaved: Boolean) {
+        persistDirty.set(false)
+        persistJob?.cancel()
+        prefs.save(eq, synchronous = false)
+        prefs.saveHasUnsavedEdits(unsaved, synchronous = false)
     }
 
     private fun observeServiceFlows() {
         viewModelScope.launch {
             GlobalEqService.status.collect { status ->
+                val wasRunning = sawServiceRunning
+                if (status.running) sawServiceRunning = true
+
                 _uiState.update { current ->
-                    val syncedEnabled = if (status.running && status.enabled != current.eq.eqEnabled) {
-                        audioEngine.eqEnabled = status.enabled
-                        status.enabled
-                    } else {
-                        current.eq.eqEnabled
+                    val syncedEnabled = when {
+                        status.running && status.enabled != current.eq.eqEnabled -> {
+                            prefs.saveEnabledOnly(status.enabled, synchronous = false)
+                            status.enabled
+                        }
+                        wasRunning && !status.running && current.eq.eqEnabled -> {
+                            prefs.saveEnabledOnly(false, synchronous = false)
+                            false
+                        }
+                        else -> current.eq.eqEnabled
                     }
                     current.copy(
                         serviceStatus = status.copy(
@@ -371,12 +573,13 @@ class BandcraftViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             GlobalEqService.deviceVolumeStep.collect { step ->
                 val maxVol = GlobalEqService.deviceVolumeMax.value.coerceAtLeast(1)
+                val db = GlobalEqService.deviceVolumeDb.value
+                val label = GlobalEqService.deviceVolumeDbLabel.value
                 _uiState.update { current ->
-                    val ratio = step.toFloat() / maxVol.toFloat()
-                    val nextEq = if (current.eq.dualMode && current.eq.blendSource == BlendSource.VOLUME && abs(current.eq.eqBlend - ratio) > 0.005f) {
-                        val updated = current.eq.copy(eqBlend = ratio)
-                        audioEngine.updateBands(updated.effectiveGains())
-                        updated
+                    val reading = VolumeDbUtils.read(audioManager, current.connectedDevice.kind)
+                    val ratio = reading.normalizedRatio
+                    val nextEq = if (current.eq.dualMode && abs(current.eq.eqBlend - ratio) > 0.002f) {
+                        current.eq.copy(blendSource = BlendSource.VOLUME, eqBlend = ratio)
                     } else {
                         current.eq
                     }
@@ -384,49 +587,46 @@ class BandcraftViewModel(application: Application) : AndroidViewModel(applicatio
                         eq = nextEq,
                         deviceVolumeStep = step,
                         deviceVolumeMax = maxVol,
+                        deviceVolumeDb = db,
+                        deviceVolumeDbLabel = if (label.isNotBlank()) label else reading.formatLabel(),
                     )
                 }
             }
         }
-    }
-
-    private fun startVisualTicker() {
         viewModelScope.launch {
-            val buffer = FloatArray(audioEngine.fftProcessor.fftSize / 2)
-            while (isActive) {
-                val playing = audioEngine.isPlaying()
-                if (playing) {
-                    audioEngine.copySpectrumBins(buffer)
-                    val filePos = if (_uiState.value.source == AudioSource.FILE) {
-                        audioEngine.getFilePositionSeconds()
+            GlobalEqService.autoAppliedPresetEvent.collect { event ->
+                event ?: return@collect
+                if (event.timestampMs <= lastAutoEventTs) return@collect
+                lastAutoEventTs = event.timestampMs
+                _uiState.update { current ->
+                    current.copy(
+                        eq = event.eqState,
+                        activePresetId = event.presetId,
+                        hasUnsavedEdits = prefs.loadHasUnsavedEdits(),
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            GlobalEqService.connectedDevice.collect { device ->
+                _uiState.update { current ->
+                    if (device.key == current.connectedDevice.key && device.name == current.connectedDevice.name) {
+                        current
                     } else {
-                        _uiState.value.filePositionSec
+                        current.copy(connectedDevice = device)
                     }
-                    _uiState.update {
-                        it.copy(
-                            spectrumBins = buffer.copyOf(),
-                            filePositionSec = filePos,
-                            spectrumTick = it.spectrumTick + 1L,
-                        )
-                    }
-                    delay(33L)
-                } else {
-                    audioEngine.decaySpectrumWhenStopped()
-                    audioEngine.copySpectrumBins(buffer)
-                    _uiState.update {
-                        it.copy(
-                            spectrumBins = buffer.copyOf(),
-                            spectrumTick = it.spectrumTick + 1L,
-                        )
-                    }
-                    delay(65L)
                 }
             }
         }
     }
 
     override fun onCleared() {
-        audioEngine.release()
+        audioOutputMonitor.stop()
+        flushPendingPersist()
         super.onCleared()
+    }
+
+    companion object {
+        private const val PERSIST_DEBOUNCE_MS = 160L
     }
 }

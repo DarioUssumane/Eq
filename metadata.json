@@ -1,5 +1,5 @@
 {
-  "name": "Bandcraft",
+  "name": "EQualizer",
   "description": "Dark studio dual 10-band sound equalizer with real-time DSP preview and system-wide Android audio processing.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

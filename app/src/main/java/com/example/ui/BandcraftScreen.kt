@@ -1,14 +1,18 @@
 package com.example.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,27 +29,25 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AudioFile
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.NotificationsActive
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -54,70 +56,84 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.model.AudioSource
-import com.example.model.BlendSource
+import com.example.model.EqPreset
 import com.example.model.EqSlot
-import com.example.model.formatFrequency
-import com.example.model.formatTime
+import com.example.model.PresetMode
+import com.example.ui.components.AppUpdateSheet
+import com.example.ui.components.AudioDeviceCard
+import com.example.ui.components.DeviceLinkDialog
 import com.example.ui.components.FaderBank
 import com.example.ui.components.FrequencyCurveCanvas
-import com.example.ui.components.StudioActionButton
+import com.example.ui.components.PresetNameDialog
+import com.example.ui.components.PresetOptionsDialog
+import com.example.ui.components.PresetsPanel
 import com.example.ui.components.StudioLedDot
-import com.example.ui.components.StudioSegmentedToggle
 import com.example.ui.components.StudioSlider
+import com.example.ui.components.UpdateAvailableBanner
 import com.example.ui.theme.DmSansFontFamily
 import com.example.ui.theme.IbmPlexMonoFontFamily
-import com.example.ui.theme.StudioAmber
-import com.example.ui.theme.StudioAmberBright
-import com.example.ui.theme.StudioBorder
-import com.example.ui.theme.StudioBorderStrong
-import com.example.ui.theme.StudioBypassSlate
-import com.example.ui.theme.StudioCanvas
-import com.example.ui.theme.StudioChassis
-import com.example.ui.theme.StudioCyan
-import com.example.ui.theme.StudioCyanBright
-import com.example.ui.theme.StudioGreenLive
-import com.example.ui.theme.StudioSurface
-import com.example.ui.theme.StudioSurfaceRaised
-import com.example.ui.theme.StudioText
-import com.example.ui.theme.StudioTextDim
-import com.example.ui.theme.StudioTextMuted
-import com.example.ui.theme.StudioTextPrimary
-import kotlin.math.ln
+import com.example.ui.theme.StudioMotion
+import com.example.ui.theme.StudioTheme
+import com.example.ui.theme.ambientGlassBackdrop
+import com.example.ui.theme.liquidGlassSurface
+import com.example.ui.theme.studioPressScale
+import com.example.updater.AvailableUpdate
+import com.example.updater.UpdaterUiState
 
 @Composable
 fun BandcraftScreen(
     uiState: BandcraftUiState,
     onToggleDualMode: (Boolean) -> Unit,
     onTogglePower: () -> Unit,
-    onTogglePlayStop: () -> Unit,
-    onPickAudioFile: () -> Unit,
-    onSelectSource: (AudioSource) -> Unit,
-    onSineFreqNormChange: (Float) -> Unit,
-    onSeekFileNorm: (Float) -> Unit,
-    onToggleFileLoop: () -> Unit,
-    onSelectBlendSource: (BlendSource) -> Unit,
     onBlendChange: (Float) -> Unit,
     onSelectSlot: (EqSlot) -> Unit,
-    onCopySlot: () -> Unit,
     onResetActiveSlot: () -> Unit,
     onBandGainChange: (Int, Float) -> Unit,
     onBandReset: (Int) -> Unit,
     onBandMuteToggle: (Int) -> Unit,
-    onToggleService: () -> Unit,
-    onRequestNotifications: () -> Unit,
+    onInputGainChange: (Float) -> Unit,
+    onInputGainReset: () -> Unit,
+    onGestureEnd: () -> Unit = {},
+    onSavePreset: (String) -> Unit,
+    onApplyPreset: (String) -> Unit,
+    onUpdatePreset: (String) -> Unit,
+    onRenamePreset: (String, String) -> Unit,
+    onDeletePreset: (String) -> Unit,
+    onLinkPresetToCurrentDevice: (String) -> Unit,
+    onUnlinkDevice: (String) -> Unit,
+    updaterState: UpdaterUiState = UpdaterUiState(),
+    onSaveUpdateSource: (String, String) -> Unit = { _, _ -> },
+    onCheckUpdates: () -> Unit = {},
+    onDownloadAndInstallUpdate: (AvailableUpdate) -> Unit = {},
+    onRetryInstallUpdate: (AvailableUpdate, String) -> Unit = { _, _ -> },
+    onDismissUpdateBanner: () -> Unit = {},
+    onClearUpdateSource: () -> Unit = {},
     modifier: Modifier = Modifier,
+    visualizerTargets: FloatArray? = null,
+    isVisualizerPlaying: Boolean = false,
 ) {
     val eq = uiState.eq
+    val colors = StudioTheme.colors
     val scrollState = rememberScrollState()
+
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var showLinkDialog by remember { mutableStateOf(false) }
+    var showUpdateSheet by remember { mutableStateOf(false) }
+    var optionsPreset by remember { mutableStateOf<EqPreset?>(null) }
+    var renamingPreset by remember { mutableStateOf<EqPreset?>(null) }
+    val modeAccent = if (eq.dualMode) {
+        if (colors.isDark) colors.accentCyanBright else colors.accentCyan
+    } else {
+        colors.accentGreen
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(Color(0xFF101318), StudioCanvas, StudioCanvas)
-                )
+            .ambientGlassBackdrop(
+                colors = colors,
+                eqEnabled = eq.eqEnabled,
+                dualMode = eq.dualMode,
             )
             .windowInsetsPadding(WindowInsets.safeDrawing),
         contentAlignment = Alignment.TopCenter,
@@ -130,69 +146,203 @@ fun BandcraftScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 1. Studio Header
+            // 1. Liquid Glass Studio Header
             StudioHeader(
                 dualMode = eq.dualMode,
                 eqEnabled = eq.eqEnabled,
+                activeSlot = eq.activeSlot,
+                isActiveSlotFlat = eq.isSlotFlat(eq.activeSlot),
+                hasUpdateBadge = updaterState.hasUpdateBadge,
                 onToggleDualMode = onToggleDualMode,
+                onReset = onResetActiveSlot,
+                onOpenUpdates = { showUpdateSheet = true },
                 onTogglePower = onTogglePower,
             )
 
-            // 2. Source & Dual Blend Panel
-            SourceAndBlendPanel(
-                uiState = uiState,
-                onTogglePlayStop = onTogglePlayStop,
-                onPickAudioFile = onPickAudioFile,
-                onSelectSource = onSelectSource,
-                onSineFreqNormChange = onSineFreqNormChange,
-                onSeekFileNorm = onSeekFileNorm,
-                onToggleFileLoop = onToggleFileLoop,
-                onSelectBlendSource = onSelectBlendSource,
-                onBlendChange = onBlendChange,
+            // Update Available Banner (visible even when EQ is bypassed)
+            UpdateAvailableBanner(
+                updaterState = updaterState,
+                accent = modeAccent,
+                onOpenSheet = { showUpdateSheet = true },
+                onDownloadAndInstall = onDownloadAndInstallUpdate,
+                onRetryInstall = onRetryInstallUpdate,
+                onDismiss = onDismissUpdateBanner,
             )
 
-            // 3. Interactive Frequency Curve Canvas with Live FFT Spectrum
-            FrequencyCurveCanvas(
-                state = eq,
-                spectrumBins = uiState.spectrumBins,
-                sampleRate = uiState.sampleRate,
-                onBandGainChange = onBandGainChange,
-                onBandReset = onBandReset,
-                height = 248.dp,
-            )
-
-            // 4. Dual EQ Slot Switcher (shown only in Dual EQ mode)
+            // Everything below the header hides cleanly when EQ is turned off
             AnimatedVisibility(
-                visible = eq.dualMode,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
+                visible = eq.eqEnabled,
+                enter = fadeIn(StudioMotion.FloatSpring) + expandVertically(StudioMotion.SizeSpring),
+                exit = fadeOut(StudioMotion.FloatSpring) + shrinkVertically(StudioMotion.SizeSpring),
             ) {
-                DualSlotBar(
-                    activeSlot = eq.activeSlot,
-                    onSelectSlot = onSelectSlot,
-                    onCopySlot = onCopySlot,
-                    onResetActiveSlot = onResetActiveSlot,
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    // 2. Dual Mode Volume Blend Panel (shown only in Dual mode)
+                    AnimatedVisibility(
+                        visible = eq.dualMode,
+                        enter = fadeIn(StudioMotion.FloatSpring) + expandVertically(StudioMotion.SizeSpring),
+                        exit = fadeOut(StudioMotion.FloatSpring) + shrinkVertically(StudioMotion.SizeSpring),
+                    ) {
+                        DualBlendPanel(
+                            uiState = uiState,
+                            onBlendChange = onBlendChange,
+                        )
+                    }
+
+                    // 3. Interactive 10-Band Frequency Curve Glass Window (anchored height for 120 Hz fluidity)
+                    val volumeRatio = eq.eqBlend.coerceIn(0f, 1f)
+                    FrequencyCurveCanvas(
+                        state = eq,
+                        sampleRate = uiState.sampleRate,
+                        onBandGainChange = onBandGainChange,
+                        onBandReset = onBandReset,
+                        onGestureEnd = onGestureEnd,
+                        height = 256.dp,
+                        visualizerTargets = visualizerTargets,
+                        isVisualizerPlaying = isVisualizerPlaying,
+                        volumeRatio = volumeRatio,
+                    )
+
+                    // 4. Min/Max Volume Slot Switcher (shown only in Dual mode)
+                    AnimatedVisibility(
+                        visible = eq.dualMode,
+                        enter = fadeIn(StudioMotion.FloatSpring) + expandVertically(StudioMotion.SizeSpring),
+                        exit = fadeOut(StudioMotion.FloatSpring) + shrinkVertically(StudioMotion.SizeSpring),
+                    ) {
+                        DualSlotBar(
+                            activeSlot = eq.activeSlot,
+                            onToggleSlot = {
+                                onSelectSlot(if (eq.activeSlot == EqSlot.EQ1) EqSlot.EQ2 else EqSlot.EQ1)
+                            },
+                        )
+                    }
+
+                    // 5. Liquid Glass Volume Gain + 10-Band Precision Scroll Fader Bank
+                    FaderBank(
+                        state = eq,
+                        onBandGainChange = onBandGainChange,
+                        onBandReset = onBandReset,
+                        onBandMuteToggle = onBandMuteToggle,
+                        onInputGainChange = onInputGainChange,
+                        onInputGainReset = onInputGainReset,
+                        onGestureEnd = onGestureEnd,
+                    )
+
+                    // 6. Connected Audio Output Device Glass Card
+                    AudioDeviceCard(
+                        device = uiState.connectedDevice,
+                        linkedPreset = uiState.linkedPresetForCurrentDevice(),
+                        onOpenLinkDialog = { showLinkDialog = true },
+                    )
+
+                    // 7. Mode-Specific Presets Glass Panel
+                    PresetsPanel(
+                        isDualMode = eq.dualMode,
+                        presets = uiState.currentModePresets(),
+                        activePresetId = uiState.activePresetId,
+                        deviceLinks = uiState.deviceLinks,
+                        connectedDevice = uiState.connectedDevice,
+                        onApplyPreset = { preset -> onApplyPreset(preset.id) },
+                        onOpenSaveDialog = { showSaveDialog = true },
+                        onOpenPresetOptions = { preset -> optionsPreset = preset },
+                    )
+                }
             }
 
-            // 5. Recessed Aluminum-Style 10-Band Vertical Fader Bank
-            FaderBank(
-                state = eq,
-                onBandGainChange = onBandGainChange,
-                onBandReset = onBandReset,
-                onBandMuteToggle = onBandMuteToggle,
-            )
-
-            // 6. Native Service Status Footer
-            StudioFooter(
-                uiState = uiState,
-                onToggleService = onToggleService,
-                onRequestNotifications = onRequestNotifications,
-                onResetFlat = onResetActiveSlot,
-            )
-
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(10.dp))
         }
+    }
+
+    if (showSaveDialog) {
+        val accent = if (eq.dualMode) colors.accentCyan else colors.accentGreen
+        PresetNameDialog(
+            title = stringResource(if (eq.dualMode) R.string.save_dual_preset_title else R.string.save_single_preset_title),
+            confirmLabel = stringResource(R.string.save_preset),
+            accent = accent,
+            onDismiss = { showSaveDialog = false },
+            onConfirm = { name ->
+                onSavePreset(name)
+                showSaveDialog = false
+            },
+        )
+    }
+
+    renamingPreset?.let { preset ->
+        val accent = if (preset.mode == PresetMode.DUAL) colors.accentCyan else colors.accentGreen
+        PresetNameDialog(
+            title = stringResource(R.string.rename_preset),
+            confirmLabel = stringResource(R.string.save_preset),
+            initialValue = preset.name,
+            accent = accent,
+            onDismiss = { renamingPreset = null },
+            onConfirm = { newName ->
+                onRenamePreset(preset.id, newName)
+                renamingPreset = null
+            },
+        )
+    }
+
+    optionsPreset?.let { preset ->
+        val isLinkedHere = uiState.currentDeviceLink()?.presetId == preset.id
+        val currentMode = if (eq.dualMode) PresetMode.DUAL else PresetMode.SINGLE
+        PresetOptionsDialog(
+            preset = preset,
+            connectedDevice = uiState.connectedDevice,
+            isLinkedToCurrentDevice = isLinkedHere,
+            isSameModeAsCurrent = preset.mode == currentMode,
+            onDismiss = { optionsPreset = null },
+            onToggleLinkCurrentDevice = {
+                if (isLinkedHere) {
+                    onUnlinkDevice(uiState.connectedDevice.key)
+                } else {
+                    onLinkPresetToCurrentDevice(preset.id)
+                }
+                optionsPreset = null
+            },
+            onUpdateWithCurrent = {
+                onUpdatePreset(preset.id)
+                optionsPreset = null
+            },
+            onRename = {
+                renamingPreset = preset
+                optionsPreset = null
+            },
+            onDelete = {
+                onDeletePreset(preset.id)
+                optionsPreset = null
+            },
+        )
+    }
+
+    if (showLinkDialog) {
+        DeviceLinkDialog(
+            device = uiState.connectedDevice,
+            allPresets = uiState.presets,
+            deviceLinks = uiState.deviceLinks,
+            onDismiss = { showLinkDialog = false },
+            onSelectPreset = { preset ->
+                onLinkPresetToCurrentDevice(preset.id)
+                showLinkDialog = false
+            },
+            onUnlinkDevice = { deviceKey ->
+                onUnlinkDevice(deviceKey)
+            },
+        )
+    }
+
+    if (showUpdateSheet) {
+        AppUpdateSheet(
+            updaterState = updaterState,
+            accent = modeAccent,
+            onDismiss = { showUpdateSheet = false },
+            onSaveAndCheck = onSaveUpdateSource,
+            onCheckNow = onCheckUpdates,
+            onDownloadAndInstall = onDownloadAndInstallUpdate,
+            onRetryInstall = onRetryInstallUpdate,
+            onClearSource = onClearUpdateSource,
+        )
     }
 }
 
@@ -200,9 +350,15 @@ fun BandcraftScreen(
 private fun StudioHeader(
     dualMode: Boolean,
     eqEnabled: Boolean,
+    activeSlot: EqSlot,
+    isActiveSlotFlat: Boolean,
+    hasUpdateBadge: Boolean,
     onToggleDualMode: (Boolean) -> Unit,
+    onReset: () -> Unit,
+    onOpenUpdates: () -> Unit,
     onTogglePower: () -> Unit,
 ) {
+    val colors = StudioTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -212,386 +368,307 @@ private fun StudioHeader(
     ) {
         // Brand wordmark
         Row(
-            modifier = Modifier.weight(1f).padding(end = 6.dp),
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(StudioSurfaceRaised)
-                    .border(1.dp, StudioBorderStrong, RoundedCornerShape(8.dp)),
+                    .size(32.dp)
+                    .liquidGlassSurface(colors = colors, cornerRadius = 11.dp, raised = true),
                 contentAlignment = Alignment.Center,
             ) {
+                val logoTint by animateColorAsState(
+                    targetValue = when {
+                        !eqEnabled -> colors.bypassSlate
+                        dualMode -> if (colors.isDark) colors.accentCyanBright else colors.accentCyan
+                        else -> colors.accentGreen
+                    },
+                    animationSpec = StudioMotion.ColorSpring,
+                    label = "logo_tint",
+                )
                 Icon(
                     imageVector = Icons.Rounded.GraphicEq,
                     contentDescription = null,
-                    tint = if (eqEnabled) StudioAmber else StudioBypassSlate,
-                    modifier = Modifier.size(16.dp),
+                    tint = logoTint,
+                    modifier = Modifier.size(17.dp),
                 )
             }
             Text(
                 text = stringResource(R.string.app_name),
                 fontFamily = DmSansFontFamily,
-                fontSize = 17.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
-                color = StudioTextPrimary,
+                color = colors.textPrimary,
                 letterSpacing = (-0.4).sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
 
-        // Mode toggle + power button
+        // Reset + Single/Dual pill + Power button
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            StudioSegmentedToggle(
-                options = listOf(stringResource(R.string.mode_single_eq), stringResource(R.string.mode_dual_eq)),
-                selectedIndex = if (dualMode) 1 else 0,
-                onSelect = { onToggleDualMode(it == 1) },
-                activeColor = if (dualMode) StudioCyanBright else StudioAmber,
-                testTagPrefix = "eq_mode",
-            )
+            AnimatedVisibility(
+                visible = eqEnabled,
+                enter = fadeIn(StudioMotion.FloatSpring) + expandHorizontally(StudioMotion.SizeSpring),
+                exit = fadeOut(StudioMotion.FloatSpring) + shrinkHorizontally(StudioMotion.SizeSpring),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val isDualResetDisabled = dualMode && isActiveSlotFlat
+                    val resetInteraction = remember { MutableInteractionSource() }
+                    val resetTintOverride = when {
+                        !dualMode || isDualResetDisabled -> null
+                        activeSlot == EqSlot.EQ1 -> colors.accentCyan
+                        else -> colors.accentAmber
+                    }
+                    val resetIconColor by animateColorAsState(
+                        targetValue = when {
+                            !dualMode || isDualResetDisabled -> colors.textPrimary
+                            activeSlot == EqSlot.EQ1 -> colors.accentCyan
+                            else -> colors.accentAmber
+                        },
+                        animationSpec = StudioMotion.ColorSpring,
+                        label = "reset_icon_color",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .studioPressScale(resetInteraction, pressedScale = 0.92f)
+                            .size(38.dp)
+                            .liquidGlassSurface(
+                                colors = colors,
+                                cornerRadius = 19.dp,
+                                raised = true,
+                                tintOverride = resetTintOverride,
+                                borderOverride = resetTintOverride,
+                            )
+                            .clip(RoundedCornerShape(19.dp))
+                            .clickable(
+                                interactionSource = resetInteraction,
+                                indication = null,
+                                enabled = !isDualResetDisabled,
+                                onClick = onReset,
+                            )
+                            .testTag("reset_flat_button"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestartAlt,
+                            contentDescription = stringResource(R.string.reset_flat),
+                            tint = resetIconColor,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
 
-            StudioActionButton(
-                label = stringResource(if (eqEnabled) R.string.eq_on else R.string.eq_off),
-                icon = Icons.Rounded.PowerSettingsNew,
-                onClick = onTogglePower,
-                isActive = eqEnabled,
-                accentColor = StudioAmber,
-                filledWhenActive = true,
-                testTagName = "eq_power_button",
+                    val modeInteraction = remember { MutableInteractionSource() }
+                    val modeColor by animateColorAsState(
+                        targetValue = if (dualMode) {
+                            if (colors.isDark) colors.accentCyanBright else colors.accentCyan
+                        } else {
+                            colors.accentGreen
+                        },
+                        animationSpec = StudioMotion.ColorSpring,
+                        label = "mode_color",
+                    )
+                    Row(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .studioPressScale(modeInteraction, pressedScale = 0.94f)
+                            .height(38.dp)
+                            .liquidGlassSurface(
+                                colors = colors,
+                                cornerRadius = 19.dp,
+                                raised = true,
+                                tintOverride = modeColor,
+                                borderOverride = modeColor,
+                            )
+                            .clip(RoundedCornerShape(19.dp))
+                            .clickable(interactionSource = modeInteraction, indication = null) {
+                                onToggleDualMode(!dualMode)
+                            }
+                            .padding(horizontal = 12.dp)
+                            .testTag("eq_mode_switch"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        StudioLedDot(color = modeColor, sizeDp = 7)
+                        AnimatedContent(
+                            targetState = dualMode,
+                            transitionSpec = {
+                                fadeIn(StudioMotion.CrispFloatSpring) togetherWith fadeOut(StudioMotion.CrispFloatSpring)
+                            },
+                            label = "mode_label_transition",
+                        ) { isDual ->
+                            Text(
+                                text = stringResource(if (isDual) R.string.mode_dual_eq else R.string.mode_single_eq),
+                                fontFamily = DmSansFontFamily,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = modeColor,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            val updatesInteraction = remember { MutableInteractionSource() }
+            val updatesColor by animateColorAsState(
+                targetValue = when {
+                    hasUpdateBadge -> if (dualMode) colors.accentCyan else colors.accentGreen
+                    else -> colors.textPrimary
+                },
+                animationSpec = StudioMotion.ColorSpring,
+                label = "updates_icon_color",
             )
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .studioPressScale(updatesInteraction, pressedScale = 0.92f)
+                    .size(38.dp)
+                    .liquidGlassSurface(
+                        colors = colors,
+                        cornerRadius = 19.dp,
+                        raised = true,
+                        tintOverride = if (hasUpdateBadge) updatesColor else null,
+                        borderOverride = if (hasUpdateBadge) updatesColor else null,
+                    )
+                    .clip(RoundedCornerShape(19.dp))
+                    .clickable(interactionSource = updatesInteraction, indication = null, onClick = onOpenUpdates)
+                    .testTag("updates_button"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SystemUpdate,
+                    contentDescription = stringResource(R.string.update_button_desc),
+                    tint = updatesColor,
+                    modifier = Modifier.size(18.dp),
+                )
+                if (hasUpdateBadge) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 6.dp, end = 6.dp)
+                            .size(7.dp)
+                            .background(updatesColor, CircleShape),
+                    )
+                }
+            }
+
+            val powerInteraction = remember { MutableInteractionSource() }
+            val powerColor by animateColorAsState(
+                targetValue = if (eqEnabled) colors.accentGreen else colors.danger,
+                animationSpec = StudioMotion.ColorSpring,
+                label = "power_color",
+            )
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .studioPressScale(powerInteraction, pressedScale = 0.92f)
+                    .size(38.dp)
+                    .liquidGlassSurface(
+                        colors = colors,
+                        cornerRadius = 19.dp,
+                        raised = true,
+                        tintOverride = powerColor,
+                        borderOverride = powerColor,
+                    )
+                    .clip(RoundedCornerShape(19.dp))
+                    .clickable(interactionSource = powerInteraction, indication = null, onClick = onTogglePower)
+                    .testTag("eq_power_button"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PowerSettingsNew,
+                    contentDescription = stringResource(if (eqEnabled) R.string.eq_on else R.string.eq_off),
+                    tint = powerColor,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun SourceAndBlendPanel(
+private fun DualBlendPanel(
     uiState: BandcraftUiState,
-    onTogglePlayStop: () -> Unit,
-    onPickAudioFile: () -> Unit,
-    onSelectSource: (AudioSource) -> Unit,
-    onSineFreqNormChange: (Float) -> Unit,
-    onSeekFileNorm: (Float) -> Unit,
-    onToggleFileLoop: () -> Unit,
-    onSelectBlendSource: (BlendSource) -> Unit,
     onBlendChange: (Float) -> Unit,
 ) {
     val eq = uiState.eq
-    val shape = RoundedCornerShape(14.dp)
+    val colors = StudioTheme.colors
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(StudioChassis)
-            .border(1.dp, StudioBorder, shape)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .liquidGlassSurface(
+                colors = colors,
+                cornerRadius = 20.dp,
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // Primary playback row
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StudioActionButton(
-                label = stringResource(if (uiState.isPlaying) R.string.stop else R.string.play),
-                icon = if (uiState.isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                onClick = onTogglePlayStop,
-                isActive = uiState.isPlaying,
-                accentColor = StudioAmber,
-                filledWhenActive = true,
-                testTagName = "play_stop_button",
-                modifier = Modifier.weight(1f),
-            )
-
-            StudioActionButton(
-                label = stringResource(R.string.your_music),
-                icon = Icons.Rounded.AudioFile,
-                onClick = onPickAudioFile,
-                isActive = uiState.source == AudioSource.FILE,
-                accentColor = StudioCyan,
-                testTagName = "pick_audio_button",
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        // Scrollable segmented sample switcher
-        val sampleSources = listOf(AudioSource.DEMO, AudioSource.PINK, AudioSource.WHITE, AudioSource.SINE)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            sampleSources.forEach { src ->
-                val active = uiState.source == src
-                Box(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (active) StudioSurfaceRaised else StudioSurface)
-                        .border(
-                            1.dp,
-                            if (active) StudioAmber.copy(alpha = 0.65f) else StudioBorder,
-                            RoundedCornerShape(8.dp),
-                        )
-                        .clickable { onSelectSource(src) }
-                        .padding(horizontal = 12.dp)
-                        .testTag("source_${src.name.lowercase()}"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = src.label,
-                        fontFamily = DmSansFontFamily,
-                        fontSize = 11.5.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (active) StudioAmberBright else StudioTextMuted,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-
-        // File error message if unsupported format
-        uiState.fileError?.let { err ->
             Text(
-                text = err,
+                text = stringResource(R.string.volume_label),
                 fontFamily = DmSansFontFamily,
-                fontSize = 11.5.sp,
-                color = Color(0xFFF87171),
-                modifier = Modifier.padding(horizontal = 2.dp),
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary,
+                modifier = Modifier.testTag("volume_label"),
+            )
+
+            Text(
+                text = uiState.deviceVolumeDbLabel,
+                fontFamily = IbmPlexMonoFontFamily,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary,
+                modifier = Modifier.testTag("volume_db_label"),
             )
         }
 
-        // Local file seek timeline + loop toggle
-        AnimatedVisibility(visible = uiState.source == AudioSource.FILE && uiState.fileName != null) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = uiState.fileName.orEmpty(),
-                        fontFamily = DmSansFontFamily,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = StudioText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "${formatTime(uiState.filePositionSec)} / ${formatTime(uiState.fileDurationSec)}",
-                        fontFamily = IbmPlexMonoFontFamily,
-                        fontSize = 10.5.sp,
-                        color = StudioTextMuted,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val progress = if (uiState.fileDurationSec > 0.0) {
-                        (uiState.filePositionSec / uiState.fileDurationSec).toFloat().coerceIn(0f, 1f)
-                    } else 0f
-                    StudioSlider(
-                        value = progress,
-                        onValueChange = onSeekFileNorm,
-                        accentColor = StudioCyan,
-                        testTagName = "file_seek_slider",
-                        accessibilityLabel = "Audio file seek position",
-                        modifier = Modifier.weight(1f),
-                    )
-                    StudioActionButton(
-                        label = stringResource(R.string.loop),
-                        icon = Icons.Rounded.Repeat,
-                        onClick = onToggleFileLoop,
-                        isActive = uiState.fileLoop,
-                        accentColor = StudioCyan,
-                        testTagName = "file_loop_button",
-                    )
-                }
-            }
-        }
-
-        // Logarithmic sine frequency slider (20 Hz .. 20 kHz)
-        AnimatedVisibility(visible = uiState.source == AudioSource.SINE) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "Test Tone Frequency",
-                        fontFamily = DmSansFontFamily,
-                        fontSize = 11.5.sp,
-                        color = StudioTextMuted,
-                    )
-                    Text(
-                        text = formatFrequency(uiState.sineFreqHz),
-                        fontFamily = IbmPlexMonoFontFamily,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = StudioAmberBright,
-                    )
-                }
-                val norm = (ln(uiState.sineFreqHz.toDouble().coerceIn(20.0, 20000.0) / 20.0) / ln(1000.0))
-                    .toFloat()
-                    .coerceIn(0f, 1f)
-                StudioSlider(
-                    value = norm,
-                    onValueChange = onSineFreqNormChange,
-                    accentColor = StudioAmber,
-                    testTagName = "sine_freq_slider",
-                    accessibilityLabel = "Test tone frequency slider",
-                )
-            }
-        }
-
-        // Dual EQ blend control bar
-        AnimatedVisibility(
-            visible = eq.dualMode,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically(),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(StudioSurface)
-                    .border(1.dp, StudioBorder, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    StudioSegmentedToggle(
-                        options = listOf(
-                            stringResource(R.string.blend_test_slider),
-                            stringResource(R.string.blend_phone_volume),
-                        ),
-                        selectedIndex = if (eq.blendSource == BlendSource.VOLUME) 1 else 0,
-                        onSelect = { onSelectBlendSource(if (it == 1) BlendSource.VOLUME else BlendSource.TEST) },
-                        activeColor = if (eq.blendSource == BlendSource.VOLUME) StudioCyanBright else StudioAmber,
-                        testTagPrefix = "blend_source",
-                    )
-
-                    if (eq.blendSource == BlendSource.VOLUME) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.VolumeUp,
-                                contentDescription = null,
-                                tint = StudioCyan,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = "${uiState.deviceVolumeStep}/${uiState.deviceVolumeMax}",
-                                fontFamily = IbmPlexMonoFontFamily,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = StudioText,
-                            )
-                        }
-                    }
-                }
-
-                StudioSlider(
-                    value = eq.eqBlend,
-                    onValueChange = onBlendChange,
-                    isDualBlend = true,
-                    testTagName = "dual_blend_slider",
-                    accessibilityLabel = "Blend slider between EQ 1 and EQ 2",
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "EQ 1  ${eq.eq1Percent()}%",
-                        fontFamily = IbmPlexMonoFontFamily,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = StudioCyanBright,
-                    )
-                    Text(
-                        text = "${eq.eq2Percent()}%  EQ 2",
-                        fontFamily = IbmPlexMonoFontFamily,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = StudioAmberBright,
-                    )
-                }
-            }
-        }
+        StudioSlider(
+            value = eq.eqBlend,
+            onValueChange = onBlendChange,
+            isDualBlend = true,
+            testTagName = "dual_blend_slider",
+            accessibilityLabel = "Volume decibel blend slider between Min Volume and Max Volume EQ",
+        )
     }
 }
 
 @Composable
 private fun DualSlotBar(
     activeSlot: EqSlot,
-    onSelectSlot: (EqSlot) -> Unit,
-    onCopySlot: () -> Unit,
-    onResetActiveSlot: () -> Unit,
+    onToggleSlot: () -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            SlotSelectorChip(
-                label = stringResource(R.string.eq1_label),
-                selected = activeSlot == EqSlot.EQ1,
-                accentColor = StudioCyan,
-                onClick = { onSelectSlot(EqSlot.EQ1) },
-                testTagName = "slot_eq1_button",
-                modifier = Modifier.weight(1f),
-            )
-            SlotSelectorChip(
-                label = stringResource(R.string.eq2_label),
-                selected = activeSlot == EqSlot.EQ2,
-                accentColor = StudioAmber,
-                onClick = { onSelectSlot(EqSlot.EQ2) },
-                testTagName = "slot_eq2_button",
-                modifier = Modifier.weight(1f),
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            StudioActionButton(
-                label = stringResource(if (activeSlot == EqSlot.EQ1) R.string.copy_to_eq2 else R.string.copy_to_eq1),
-                icon = Icons.Rounded.ContentCopy,
-                onClick = onCopySlot,
-                testTagName = "copy_slot_button",
-                modifier = Modifier.weight(1f),
-            )
-            StudioActionButton(
-                label = stringResource(if (activeSlot == EqSlot.EQ1) R.string.reset_eq1 else R.string.reset_eq2),
-                icon = Icons.Rounded.RestartAlt,
-                onClick = onResetActiveSlot,
-                testTagName = "reset_slot_button",
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
+    val colors = StudioTheme.colors
+    val isEq1 = activeSlot == EqSlot.EQ1
+    val accent by animateColorAsState(
+        targetValue = if (isEq1) colors.accentCyan else colors.accentAmber,
+        animationSpec = StudioMotion.ColorSpring,
+        label = "dual_slot_accent",
+    )
+    SlotSelectorChip(
+        label = stringResource(if (isEq1) R.string.eq1_label else R.string.eq2_label),
+        selected = true,
+        accentColor = accent,
+        onClick = onToggleSlot,
+        testTagName = "slot_switch_button",
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 @Composable
@@ -603,133 +680,50 @@ private fun SlotSelectorChip(
     testTagName: String,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val colors = StudioTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val fgColor by animateColorAsState(
+        targetValue = if (selected) accentColor else colors.textMuted,
+        animationSpec = StudioMotion.ColorSpring,
+        label = "slot_chip_fg",
+    )
     Row(
         modifier = modifier
             .minimumInteractiveComponentSize()
-            .height(38.dp)
-            .clip(shape)
-            .background(if (selected) accentColor.copy(alpha = 0.14f) else StudioChassis)
-            .border(1.dp, if (selected) accentColor else StudioBorder, shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp)
+            .studioPressScale(interactionSource, pressedScale = 0.97f)
+            .height(40.dp)
+            .liquidGlassSurface(
+                colors = colors,
+                cornerRadius = 20.dp,
+                raised = true,
+                tintOverride = if (selected) accentColor else null,
+                borderOverride = if (selected) accentColor else null,
+            )
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 12.dp)
             .testTag(testTagName),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        StudioLedDot(color = if (selected) accentColor else StudioBypassSlate)
+        StudioLedDot(color = if (selected) accentColor else colors.bypassSlate)
         Spacer(Modifier.width(7.dp))
-        Text(
-            text = label,
-            fontFamily = DmSansFontFamily,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = if (selected) accentColor else StudioTextMuted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
-private fun StudioFooter(
-    uiState: BandcraftUiState,
-    onToggleService: () -> Unit,
-    onRequestNotifications: () -> Unit,
-    onResetFlat: () -> Unit,
-) {
-    val status = uiState.serviceStatus
-    val eq = uiState.eq
-    val shape = RoundedCornerShape(12.dp)
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(StudioChassis)
-            .border(1.dp, StudioBorder, shape)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                StudioLedDot(
-                    color = when {
-                        status.running && eq.eqEnabled -> StudioGreenLive
-                        status.running -> StudioAmber
-                        else -> StudioBypassSlate
-                    },
-                    sizeDp = 8,
-                )
-                Column {
-                    Text(
-                        text = if (status.running) status.engineName else "Service Stopped",
-                        fontFamily = IbmPlexMonoFontFamily,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = StudioText,
-                        maxLines = 1,
-                    )
-                    Text(
-                        text = when {
-                            status.running && eq.eqEnabled -> "Global session active"
-                            status.running -> "Bypassed in background"
-                            else -> "In-app DSP preview only"
-                        },
-                        fontFamily = DmSansFontFamily,
-                        fontSize = 10.5.sp,
-                        color = StudioTextDim,
-                        maxLines = 1,
-                    )
-                }
-            }
-
-            StudioActionButton(
-                label = stringResource(if (status.running) R.string.stop_service else R.string.start_service),
-                icon = null,
-                onClick = onToggleService,
-                isActive = status.running,
-                accentColor = StudioAmber,
-                testTagName = "service_toggle_button",
+        AnimatedContent(
+            targetState = label,
+            transitionSpec = {
+                fadeIn(StudioMotion.CrispFloatSpring) togetherWith fadeOut(StudioMotion.CrispFloatSpring)
+            },
+            label = "slot_label_transition",
+        ) { currentLabel ->
+            Text(
+                text = currentLabel,
+                fontFamily = DmSansFontFamily,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = fgColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-        }
-
-        val showNotifButton = !status.notificationsAllowed
-        val showResetFlat = !eq.dualMode && eq.isSingleModified()
-        if (showNotifButton || showResetFlat) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (showNotifButton) {
-                    StudioActionButton(
-                        label = stringResource(R.string.allow_notifications),
-                        icon = Icons.Rounded.NotificationsActive,
-                        onClick = onRequestNotifications,
-                        accentColor = StudioCyan,
-                        isActive = true,
-                        testTagName = "allow_notifications_button",
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                if (showResetFlat) {
-                    StudioActionButton(
-                        label = stringResource(R.string.reset_flat),
-                        icon = Icons.Rounded.RestartAlt,
-                        onClick = onResetFlat,
-                        testTagName = "reset_flat_button",
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
         }
     }
 }
